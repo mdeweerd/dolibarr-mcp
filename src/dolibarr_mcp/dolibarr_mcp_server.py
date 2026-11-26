@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import sys
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -24,6 +25,7 @@ from mcp.types import (
     BlobResourceContents,
     CallToolResult,
     EmbeddedResource,
+    ListToolsRequest,
     TextContent,
     Tool,
 )
@@ -145,6 +147,18 @@ def _summarize_supplier_invoice(invoice: dict[str, Any]) -> dict[str, Any]:
         "status": INVOICE_STATUS_LABELS.get(status, status) if status is not None else None,
         "paid": str(invoice.get("paye")) == "1",
         "remain_to_pay": invoice.get("remaintopay"),
+    }
+
+
+def _summarize_social_contribution(contrib: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the fields useful to list social contributions (raw objects are ~10 KB each)."""
+    return {
+        "id": _to_int(contrib.get("id")),
+        "label": contrib.get("label"),
+        "type": _to_int(contrib.get("type", contrib.get("fk_type"))),
+        "amount": contrib.get("amount"),
+        "period": _to_int(contrib.get("period", contrib.get("perio" "de"))),
+        "paid": str(contrib.get("paye")) == "1",
     }
 
 
@@ -270,11 +284,60 @@ def is_tool_allowed(name: str, config: Config) -> bool:
     return True
 
 
+SOCIAL_CONTRIBUTION_TOOLS = frozenset(
+    {
+        "get_social_contributions",
+        "create_social_contribution",
+        "update_social_contribution",
+        "add_social_contribution_payment",
+    }
+)
+
+# Probe results are cached for 6 hours: endpoint -> (monotonic timestamp, available).
+CAPABILITY_CACHE_TTL_SECONDS = 6 * 3600
+_capability_cache: dict[str, tuple[float, bool]] = {}
+
+
+async def _endpoint_available(endpoint: str, *, no_cache: bool = False) -> bool:
+    """Probe whether a Dolibarr endpoint exists on the configured instance.
+
+    A 404 or 501 means the API class is not shipped/active (e.g. /socialcontributions
+    before Dolibarr 25) and the endpoint is reported unavailable. Any other error is
+    treated as available (fail open) so transient failures never hide tools. Results
+    are cached for CAPABILITY_CACHE_TTL_SECONDS unless ``no_cache`` is set.
+    """
+    now = time.monotonic()
+    if not no_cache:
+        cached = _capability_cache.get(endpoint)
+        if cached is not None and now - cached[0] < CAPABILITY_CACHE_TTL_SECONDS:
+            return cached[1]
+    available = True
+    try:
+        async with DolibarrClient(Config()) as client:
+            await client.request("GET", endpoint, params={"limit": 1})
+    except DolibarrAPIError as exc:
+        if exc.status_code in (404, 501):
+            available = False
+    _capability_cache[endpoint] = (now, available)
+    return available
+
+
 @server.list_tools()
-async def handle_list_tools():
-    """List the tools allowed by the current configuration."""
+async def handle_list_tools(request: ListToolsRequest):
+    """List the tools allowed by the current configuration.
+
+    Tools whose Dolibarr endpoint does not exist on the instance (probed once, cached
+    6 hours) are hidden. The MCP spec only defines ``cursor`` on ``tools/list``, but
+    ``_meta`` accepts arbitrary keys: pass ``_meta: {"no-cache": true}`` to bypass the
+    capability cache and re-probe.
+    """
     config = Config()
-    return [tool for tool in _all_tools() if is_tool_allowed(tool.name, config)]
+    meta = request.params.meta if request.params else None
+    no_cache = bool((meta.model_extra or {}).get("no-cache", False)) if meta else False
+    tools = [tool for tool in _all_tools() if is_tool_allowed(tool.name, config)]
+    if not await _endpoint_available("socialcontributions", no_cache=no_cache):
+        tools = [tool for tool in tools if tool.name not in SOCIAL_CONTRIBUTION_TOOLS]
+    return tools
 
 
 def _all_tools():
@@ -1400,6 +1463,114 @@ def _all_tools():
                 "additionalProperties": False,
             },
         ),
+        # Social Contributions (charges and taxes)
+        Tool(
+            name="get_social_contributions",
+            description=(
+                "List social contributions (URSSAF, apprenticeship tax, CFE, insurance contributions...) "
+                "as a compact summary (id, label, type, amount, period, paid flag) - the raw objects are "
+                "~10 KB each. Optional filters: period (YYYY-MM-DD or timestamp), type (contribution type "
+                "id, e.g. 1), paid (true/false)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of charges to return (default: 100)",
+                        "default": 100,
+                    },
+                    "page": {"type": "integer", "description": "Page number, starts at 1 (default: 1)", "default": 1},
+                    "period": {
+                        "type": ["string", "integer"],
+                        "description": "Only charges of this period (YYYY-MM-DD or Unix timestamp)",
+                    },
+                    "type": {"type": "integer", "description": "Only charges of this contribution type id (fk_type)"},
+                    "paid": {"type": "boolean", "description": "Only paid (true) or unpaid (false) charges"},
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="create_social_contribution",
+            description=(
+                "Create a social contribution (charge/tax). Accepts the friendly names 'type' and 'period' "
+                "(YYYY-MM-DD or Unix timestamp), translated to the server-side 'fk_type'/'period' - the raw "
+                "the raw 'type'/French-period fields are never sent. The charge is created unpaid: 'paye' follows the "
+                "payments recorded with add_social_contribution_payment. A charge that has a supporting "
+                "document (e.g. a tax notice received before the direct debit) is created unpaid and the "
+                "payment is recorded in the month of the debit."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string", "description": "Label of the charge"},
+                    "type": {"type": "integer", "description": "Contribution type id (fk_type, e.g. 1)"},
+                    "amount": {"type": "number", "description": "Amount of the charge"},
+                    "date_ech": {"type": ["string", "integer"], "description": "Due date (YYYY-MM-DD or Unix timestamp)"},
+                    "period": {
+                        "type": ["string", "integer"],
+                        "description": "Period of the charge (YYYY-MM-DD or Unix timestamp)",
+                    },
+                },
+                "required": ["label", "type", "amount", "date_ech", "period"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_social_contribution",
+            description=(
+                "Update a social contribution (label, amount, type, date_ech, period). Same friendly-name "
+                "translation as create_social_contribution: 'type'/'period' are sent as 'fk_type'/'period', "
+                "never as the raw 'type'/French-period fields."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "contribution_id": {"type": "integer", "description": "Social contribution ID"},
+                    "label": {"type": "string", "description": "New label"},
+                    "type": {"type": "integer", "description": "New contribution type id (fk_type)"},
+                    "amount": {"type": "number", "description": "New amount"},
+                    "date_ech": {"type": ["string", "integer"], "description": "New due date (YYYY-MM-DD or Unix timestamp)"},
+                    "period": {"type": ["string", "integer"], "description": "New period (YYYY-MM-DD or Unix timestamp)"},
+                },
+                "required": ["contribution_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="add_social_contribution_payment",
+            description=(
+                "Record a payment on a social contribution (POST /socialcontributions/{id}/payments). "
+                "payment_mode accepts a dictionary code (e.g. VIR) or a numeric payment_mode_id (resolve "
+                "codes with get_dictionary('payment_types')). accountid is a bank account id from "
+                "GET /bankaccounts and creates the linked bank line. The charge's paid flag ('paye') "
+                "follows these payments; closepaidcontrib=true (default) closes it when fully paid. "
+                "Returns the new payment id."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "contribution_id": {"type": "integer", "description": "Social contribution ID"},
+                    "amount": {"type": "number", "description": "Amount to pay"},
+                    "payment_mode": {
+                        "type": ["string", "integer"],
+                        "description": "Payment mode code (e.g. 'VIR') or numeric payment_mode_id",
+                    },
+                    "accountid": {"type": "integer", "description": "Bank account ID (from /bankaccounts)"},
+                    "payment_date": {"type": "string", "description": "Payment date (YYYY-MM-DD, default: today)"},
+                    "num_payment": {"type": "string", "description": "Payment number (optional)"},
+                    "note": {"type": "string", "description": "Note on the payment (optional)"},
+                    "closepaidcontrib": {
+                        "type": "boolean",
+                        "description": "Close the charge when the payment balances it (default: true)",
+                        "default": True,
+                    },
+                },
+                "required": ["contribution_id", "amount", "payment_mode"],
+                "additionalProperties": False,
+            },
+        ),
         # Order Management CRUD
         Tool(
             name="get_orders",
@@ -2294,6 +2465,28 @@ async def handle_call_tool(name: str, arguments: dict):
             elif name == "pay_supplier_invoice":
                 invoice_id = arguments.pop("invoice_id")
                 result = await client.pay_supplier_invoice(invoice_id, **arguments)
+
+            # Social Contributions
+            elif name == "get_social_contributions":
+                contributions = await client.get_social_contributions(
+                    limit=max(1, min(int(arguments.get("limit", 100)), 200)),
+                    page=max(1, int(arguments.get("page", 1))),
+                    period=arguments.get("period"),
+                    type=arguments.get("type"),
+                    paid=arguments.get("paid"),
+                )
+                result = [_summarize_social_contribution(c) for c in contributions]
+
+            elif name == "create_social_contribution":
+                result = await client.create_social_contribution(**arguments)
+
+            elif name == "update_social_contribution":
+                contribution_id = arguments.pop("contribution_id")
+                result = await client.update_social_contribution(contribution_id, **arguments)
+
+            elif name == "add_social_contribution_payment":
+                contribution_id = arguments.pop("contribution_id")
+                result = await client.add_social_contribution_payment(contribution_id, **arguments)
 
             # Order Management
             elif name == "get_orders":
