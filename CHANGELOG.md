@@ -20,7 +20,9 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   JWTs validated against the issuer JWKS (`OAUTH_ISSUER` derived from `DOLIBARR_URL`, `OAUTH_JWKS_URI`,
   optional `OAUTH_AUDIENCE` / `OAUTH_REQUIRED_SCOPES` checks) in `src/dolibarr_mcp/oauth.py`; RFC 9728
   `/.well-known/oauth-protected-resource` metadata is published. The legacy static bearer remains
-  available with `MCP_AUTH_MODE=token` + `MCP_HTTP_TOKEN`.
+  available with `MCP_AUTH_MODE=token` + `MCP_HTTP_TOKEN`. After OAuth validation the server resolves the
+  authenticated user's own `llx_user.api_key` (bootstrap `DOLIBARR_API_KEY` on `GET /users/{id}`, cached
+  per user) and runs Dolibarr API calls with that per-user key.
 - GitHub Actions integration workflow (`.github/workflows/integration.yml`): runs `pytest -m integration`
   against a real Dolibarr instance (MariaDB service + demo dump + PHP built-in server). The Dolibarr
   tarball and demo dump are cached with `actions/cache` keyed on `DOLIBARR_TEST_REF`, so no Docker image

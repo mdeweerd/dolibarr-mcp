@@ -42,7 +42,13 @@ from starlette.types import Receive, Scope, Send
 from . import __version__
 from .config import Config
 from .dolibarr_client import DolibarrAPIError, DolibarrClient
-from .oauth import OAuthAuthMiddleware, SmartAuthTokenValidator
+from .oauth import (
+    OAuthAuthMiddleware,
+    SmartAuthTokenValidator,
+    current_oauth_api_key,
+    resolve_dolibarr_api_key,
+    subject_user_id,
+)
 
 # Configure logging to stderr so it doesn't interfere with MCP protocol
 logging.basicConfig(
@@ -2773,6 +2779,13 @@ async def handle_call_tool(name: str, arguments: dict):
         # Initialize the config and client
         config = Config()
 
+        # In OAuth mode the request carries the authenticated user's own
+        # DOLIBARR_API_KEY (resolved by OAuthAuthMiddleware); use it so API
+        # calls run with that user's rights instead of the bootstrap key.
+        oauth_api_key = current_oauth_api_key.get()
+        if oauth_api_key:
+            config.dolibarr_api_key = oauth_api_key
+
         if not is_tool_allowed(name, config):
             denied = {
                 "error": "Forbidden",
@@ -3494,6 +3507,7 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
             await self.handler(scope, receive, send)
 
     token_validator: SmartAuthTokenValidator | None = None
+    api_key_resolver = None
     if config.oauth_enabled:
         token_validator = SmartAuthTokenValidator(
             issuer=config.effective_oauth_issuer,
@@ -3503,6 +3517,17 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
             leeway_seconds=config.oauth_leeway_seconds,
             jwks_cache_seconds=config.oauth_jwks_cache_seconds,
         )
+        # After OAuth validation, resolve the authenticated user's own
+        # DOLIBARR_API_KEY so API calls run with that user's rights.
+        api_key_cache: dict[int, str] = {}
+
+        async def resolve_user_api_key(claims):
+            user_id = subject_user_id(claims)
+            if user_id is None:
+                return None
+            return await resolve_dolibarr_api_key(config.dolibarr_url, config.dolibarr_api_key, user_id, api_key_cache)
+
+        api_key_resolver = resolve_user_api_key
 
     @asynccontextmanager
     async def lifespan(app):
@@ -3548,7 +3573,7 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
     if token_validator is not None:
         # OAuth2 (SmartAuth) is the default authentication for the HTTP listener.
         # Added after CORS so preflight requests are answered before auth.
-        middleware.append(Middleware(OAuthAuthMiddleware, validator=token_validator))
+        middleware.append(Middleware(OAuthAuthMiddleware, validator=token_validator, api_key_resolver=api_key_resolver))
     elif config.mcp_http_token:
         # Legacy static bearer token (MCP_AUTH_MODE=token).
         # Added after CORS so preflight requests are answered before auth.
