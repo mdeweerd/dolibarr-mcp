@@ -88,23 +88,27 @@ The server reads configuration from the environment or a `.env` file. Both `DOLI
 `DOLIBARR_SHOP_URL` are accepted for the base API address. The repository `.gitignore` excludes `.env`,
 so a local `.env` file will not be overwritten by `git pull` on your server.
 
-| Variable                             | Description                                                                                                                            |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `DOLIBARR_URL` / `DOLIBARR_SHOP_URL` | Base Dolibarr API endpoint, e.g. `https://example.com/api/index.php`. Trailing slashes are handled automatically.                      |
-| `DOLIBARR_API_KEY`                   | Personal Dolibarr API token.                                                                                                           |
-| `LOG_LEVEL`                          | Optional logging verbosity (`INFO`, `DEBUG`, `WARNING`, …).                                                                            |
-| `MCP_TRANSPORT`                      | Transport to use: `stdio` (default) or `http` for streamable HTTP.                                                                     |
-| `MCP_HTTP_HOST`                      | Host/interface to bind when using HTTP transport (default `127.0.0.1`).                                                                |
-| `MCP_HTTP_TOKEN`                     | Bearer token required on every HTTP request. **Mandatory** when `MCP_HTTP_HOST` is not a loopback address (always the case in Docker). |
-| `MCP_CORS_ORIGINS`                   | Comma-separated list of allowed browser origins. Empty (default) disables CORS.                                                        |
-| `MCP_READ_ONLY`                      | `true` exposes only read tools (no create/update/delete/validate). Default `false`.                                                    |
-| `MCP_ENABLE_RAW_API`                 | `true` exposes the `dolibarr_raw_api` tool (arbitrary API calls). Default `false`.                                                     |
-| `MCP_BIND_ADDRESS`                   | Host interface published by Docker Compose (default `127.0.0.1`).                                                                      |
-| `MCP_HTTP_PORT`                      | Port to bind when using HTTP transport (default `8080`).                                                                               |
-| `MCP_HOST_PORT`                      | Optional host port to publish in Docker Compose (default `18004`).                                                                     |
-| `MCP_CONTAINER_NAME`                 | Optional Docker Compose container name (default `dolibarr-mcp-server`).                                                                |
-| `MCP_NETWORK_NAME`                   | Optional Docker Compose network name (default `dolibarr-mcp-net`).                                                                     |
-| `MCP_NETWORK_EXTERNAL`               | Set to `true` to reuse an existing Docker network (default `false`).                                                                   |
+| Variable                             | Description                                                                                                                                |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `DOLIBARR_URL` / `DOLIBARR_SHOP_URL` | Base Dolibarr API endpoint, e.g. `https://example.com/api/index.php`. Trailing slashes are handled automatically.                          |
+| `DOLIBARR_API_KEY`                   | Personal Dolibarr API token.                                                                                                               |
+| `LOG_LEVEL`                          | Optional logging verbosity (`INFO`, `DEBUG`, `WARNING`, …).                                                                                |
+| `MCP_TRANSPORT`                      | Transport to use: `stdio` (default) or `http` for streamable HTTP.                                                                         |
+| `MCP_HTTP_HOST`                      | Host/interface to bind when using HTTP transport (default `127.0.0.1`).                                                                    |
+| `MCP_AUTH_MODE`                      | HTTP authentication mode: `oauth` (**default**, SmartAuth OAuth2 access tokens) or `token` (legacy static bearer).                         |
+| `OAUTH_ISSUER`                       | SmartAuth OAuth2 issuer. Empty = derived from `DOLIBARR_URL` (the Dolibarr root URL).                                                      |
+| `OAUTH_AUDIENCE`                     | Expected `aud` claim of access tokens (the OAuth `client_id` registered for the MCP server in SmartAuth admin). Empty = no audience check. |
+| `OAUTH_REQUIRED_SCOPES`              | Comma-separated scopes every access token must carry. Empty = none required.                                                               |
+| `MCP_HTTP_TOKEN`                     | Legacy static bearer token, used with `MCP_AUTH_MODE=token`. **Mandatory** in that mode when `MCP_HTTP_HOST` is not a loopback address.    |
+| `MCP_CORS_ORIGINS`                   | Comma-separated list of allowed browser origins. Empty (default) disables CORS.                                                            |
+| `MCP_READ_ONLY`                      | `true` exposes only read tools (no create/update/delete/validate). Default `false`.                                                        |
+| `MCP_ENABLE_RAW_API`                 | `true` exposes the `dolibarr_raw_api` tool (arbitrary API calls). Default `false`.                                                         |
+| `MCP_BIND_ADDRESS`                   | Host interface published by Docker Compose (default `127.0.0.1`).                                                                          |
+| `MCP_HTTP_PORT`                      | Port to bind when using HTTP transport (default `8080`).                                                                                   |
+| `MCP_HOST_PORT`                      | Optional host port to publish in Docker Compose (default `18004`).                                                                         |
+| `MCP_CONTAINER_NAME`                 | Optional Docker Compose container name (default `dolibarr-mcp-server`).                                                                    |
+| `MCP_NETWORK_NAME`                   | Optional Docker Compose network name (default `dolibarr-mcp-net`).                                                                         |
+| `MCP_NETWORK_EXTERNAL`               | Set to `true` to reuse an existing Docker network (default `false`).                                                                       |
 
 Example `.env`:
 
@@ -158,10 +162,16 @@ Example configuration (URL + optional headers):
   "url": "http://localhost:8080/",
   "headers": {
     "mcp-protocol-version": "2024-11-05",
-    "Authorization": "Bearer <MCP_HTTP_TOKEN>"
+    "Authorization": "Bearer <SMARTAUTH_ACCESS_TOKEN>"
   }
 }
 ```
+
+`<SMARTAUTH_ACCESS_TOKEN>` is an OAuth2 access token issued by the
+[SmartAuth](https://github.com/dolismartmaker/smartauth) module on your Dolibarr instance (authorization
+code + PKCE, or client credentials). The MCP server validates it against the issuer's JWKS — see
+[HTTP authentication](#-http-authentication-oauth2-smartauth). With the legacy mode
+(`MCP_AUTH_MODE=token`), use `Bearer <MCP_HTTP_TOKEN>` instead.
 
 If you are running Docker Compose, point the URL at `http://<host>:${MCP_HOST_PORT:-18004}/` instead.
 
@@ -175,7 +185,7 @@ Example entry:
 ```text
 Name: dolibarr
 URL:  http://localhost:8080/
-Header: Authorization: Bearer <MCP_HTTP_TOKEN>
+Header: Authorization: Bearer <SMARTAUTH_ACCESS_TOKEN>
 ```
 
 If you are using Docker, substitute the host port published by `docker-compose.yml`, for example
@@ -183,9 +193,23 @@ If you are using Docker, substitute the host port published by `docker-compose.y
 
 ### 🔒 Security
 
-- **HTTP authentication**: set `MCP_HTTP_TOKEN` (e.g. `openssl rand -hex 32`); clients must send
-  `Authorization: Bearer <token>`. The server refuses to listen on a non-loopback interface without a
-  token, and Docker Compose refuses to start without it.
+#### HTTP authentication (OAuth2 / SmartAuth)
+
+By default (`MCP_AUTH_MODE=oauth`) the HTTP listener authenticates clients with **OAuth2 access tokens
+issued by the SmartAuth module** on your Dolibarr instance
+([dolismartmaker/smartauth](https://github.com/dolismartmaker/smartauth)). Enable SmartAuth in Dolibarr,
+register an OAuth2 client for the MCP server (Setup → SmartAuth → OAuth2 clients), then obtain a token
+via authorization code + PKCE or client credentials and send it as `Authorization: Bearer <token>`.
+
+The server validates each token offline against the issuer's JWKS (`<issuer>/.well-known/jwks.json`,
+derived from `DOLIBARR_URL` unless `OAUTH_ISSUER` is set): RS256 signature, `iss`, `exp`/`nbf`/`iat`,
+optional `aud` (`OAUTH_AUDIENCE`) and scopes (`OAUTH_REQUIRED_SCOPES`). It also publishes
+`/.well-known/oauth-protected-resource` (RFC 9728) so MCP clients can discover the authorization server.
+The listener still refuses to bind a non-loopback interface without any authentication configured.
+
+The legacy static token remains available with `MCP_AUTH_MODE=token` + `MCP_HTTP_TOKEN` (e.g.
+`openssl rand -hex 32`).
+
 - **Network exposure**: the listener binds `127.0.0.1` by default and Docker Compose publishes the port
   on `127.0.0.1` only. Expose it further only behind a VPN or an authenticated reverse proxy
   (`MCP_BIND_ADDRESS`).

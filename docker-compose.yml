@@ -21,8 +21,17 @@ services:
       # Inside the container the listener must bind all interfaces;
       # exposure is restricted by the host port binding below.
       MCP_HTTP_HOST: 0.0.0.0
-      # Mandatory: every HTTP request must send "Authorization: Bearer <token>"
-      MCP_HTTP_TOKEN: ${MCP_HTTP_TOKEN:?MCP_HTTP_TOKEN must be set (openssl rand -hex 32)}
+      # Authentication (default): OAuth2 access tokens issued by the SmartAuth module
+      # on the Dolibarr instance, validated against the issuer JWKS. Every HTTP request
+      # must send "Authorization: Bearer <access_token>".
+      MCP_AUTH_MODE: ${MCP_AUTH_MODE:-oauth}
+      OAUTH_ISSUER: ${OAUTH_ISSUER:-}
+      OAUTH_JWKS_URI: ${OAUTH_JWKS_URI:-}
+      OAUTH_AUDIENCE: ${OAUTH_AUDIENCE:-}
+      OAUTH_REQUIRED_SCOPES: ${OAUTH_REQUIRED_SCOPES:-}
+      # Legacy static bearer, used with MCP_AUTH_MODE=token (or as fallback when no
+      # OAuth issuer can be derived). Generate with: openssl rand -hex 32
+      MCP_HTTP_TOKEN: ${MCP_HTTP_TOKEN:-}
       MCP_CORS_ORIGINS: ${MCP_CORS_ORIGINS:-}
 
       # Tool policy

@@ -13,6 +13,14 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   Enable locally with `pre-commit install`. Contributed by mdeweerd (#15 to #28).
 - GitHub Actions `pre-commit` workflow (`.github/workflows/pre-commit.yml`): runs all hooks on every pull
   request and on `main`, plus a `test` job running the test suite.
+- OAuth2 authentication for the HTTP listener, now the default access mode (`MCP_AUTH_MODE=oauth`):
+  clients authenticate with an access token issued by the
+  [SmartAuth](https://github.com/dolismartmaker/smartauth) module on the Dolibarr instance (authorization
+  code + PKCE or client credentials) and send it as `Authorization: Bearer <token>`. Tokens are RS256
+  JWTs validated against the issuer JWKS (`OAUTH_ISSUER` derived from `DOLIBARR_URL`, `OAUTH_JWKS_URI`,
+  optional `OAUTH_AUDIENCE` / `OAUTH_REQUIRED_SCOPES` checks) in `src/dolibarr_mcp/oauth.py`; RFC 9728
+  `/.well-known/oauth-protected-resource` metadata is published. The legacy static bearer remains
+  available with `MCP_AUTH_MODE=token` + `MCP_HTTP_TOKEN`.
 - GitHub Actions integration workflow (`.github/workflows/integration.yml`): runs `pytest -m integration`
   against a real Dolibarr instance (MariaDB service + demo dump + PHP built-in server). The Dolibarr
   tarball and demo dump are cached with `actions/cache` keyed on `DOLIBARR_TEST_REF`, so no Docker image
