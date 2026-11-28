@@ -40,6 +40,7 @@ from starlette.types import Receive, Scope, Send
 from . import __version__
 from .config import Config
 from .dolibarr_client import DolibarrAPIError, DolibarrClient
+from .oauth import OAuthAuthMiddleware, SmartAuthTokenValidator
 
 # Configure logging to stderr so it doesn't interfere with MCP protocol
 logging.basicConfig(
@@ -3713,14 +3714,41 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
         async def __call__(self, scope: Scope, receive: Receive, send: Send):
             await self.handler(scope, receive, send)
 
+    token_validator: SmartAuthTokenValidator | None = None
+    if config.oauth_enabled:
+        token_validator = SmartAuthTokenValidator(
+            issuer=config.effective_oauth_issuer,
+            jwks_uri=config.effective_oauth_jwks_uri,
+            audience=config.oauth_audience or None,
+            required_scopes=config.oauth_required_scope_list,
+            leeway_seconds=config.oauth_leeway_seconds,
+            jwks_cache_seconds=config.oauth_jwks_cache_seconds,
+        )
+
     @asynccontextmanager
     async def lifespan(app):
         async with session_manager.run():
-            yield
+            try:
+                yield
+            finally:
+                if token_validator is not None:
+                    await token_validator.close()
 
     async def asgi_handler(scope, receive, send):
         """Adapter to call the StreamableHTTPSessionManager with ASGI signature."""
         await session_manager.handle_request(scope, receive, send)
+
+    async def protected_resource_metadata(scope, receive, send):
+        """RFC 9728 Protected Resource Metadata, served without authentication."""
+        from starlette.responses import JSONResponse
+
+        await JSONResponse(
+            {
+                "resource": f"http://{config.mcp_http_host}:{config.mcp_http_port}/",
+                "authorization_servers": [config.effective_oauth_issuer],
+                "bearer_methods_supported": ["header"],
+            }
+        )(scope, receive, send)
 
     asgi_endpoint = ASGIEndpoint(asgi_handler)
 
@@ -3738,15 +3766,27 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
                 allow_credentials=False,
             )
         )
-    if config.mcp_http_token:
+    if token_validator is not None:
+        # OAuth2 (SmartAuth) is the default authentication for the HTTP listener.
+        # Added after CORS so preflight requests are answered before auth.
+        middleware.append(Middleware(OAuthAuthMiddleware, validator=token_validator))
+    elif config.mcp_http_token:
+        # Legacy static bearer token (MCP_AUTH_MODE=token).
         # Added after CORS so preflight requests are answered before auth.
         middleware.append(Middleware(BearerAuthMiddleware, token=config.mcp_http_token))
 
-    return Starlette(
-        routes=[
+    routes = []
+    if token_validator is not None:
+        routes.append(Route("/.well-known/oauth-protected-resource", ASGIEndpoint(protected_resource_metadata), methods=["GET"]))
+    routes.extend(
+        [
             Route("/", asgi_endpoint, methods=["GET", "POST", "DELETE"]),
             Route("/{path:path}", asgi_endpoint, methods=["GET", "POST", "DELETE"]),
-        ],
+        ]
+    )
+
+    return Starlette(
+        routes=routes,
         middleware=middleware,
         lifespan=lifespan,
     )
@@ -3754,13 +3794,16 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
 
 async def _run_http_server(config: Config) -> None:
     """Run the MCP server over HTTP (StreamableHTTP)."""
-    if not config.mcp_http_token and not config.http_host_is_loopback:
+    if not config.http_auth_active and not config.http_host_is_loopback:
         raise RuntimeError(
             f"Refusing to listen on {config.mcp_http_host} without authentication: "
-            "set MCP_HTTP_TOKEN (or bind MCP_HTTP_HOST to 127.0.0.1)."
+            "configure OAuth2 (SmartAuth, default) or set MCP_HTTP_TOKEN with "
+            "MCP_AUTH_MODE=token (or bind MCP_HTTP_HOST to 127.0.0.1)."
         )
-    if not config.mcp_http_token:
-        print("⚠️  MCP_HTTP_TOKEN not set - HTTP listener is unauthenticated (loopback only)", file=sys.stderr)
+    if not config.http_auth_active:
+        print("⚠️  No authentication configured - HTTP listener is unauthenticated (loopback only)", file=sys.stderr)
+    elif config.oauth_enabled:
+        print(f"🔐 OAuth2 authentication via SmartAuth issuer {config.effective_oauth_issuer}", file=sys.stderr)
 
     session_manager = StreamableHTTPSessionManager(server, json_response=False, stateless=False)
     app = _build_http_app(session_manager, config)
