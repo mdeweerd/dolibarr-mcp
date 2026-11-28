@@ -207,6 +207,11 @@ optional `aud` (`OAUTH_AUDIENCE`) and scopes (`OAUTH_REQUIRED_SCOPES`). It also 
 `/.well-known/oauth-protected-resource` (RFC 9728) so MCP clients can discover the authorization server.
 The listener still refuses to bind a non-loopback interface without any authentication configured.
 
+After validation, the server resolves the authenticated user's own `DOLIBARR_API_KEY`
+(`llx_user.api_key`, read via `GET /users/{id}` from the `usr:<id>` sub claim with the bootstrap key,
+then cached) and runs all Dolibarr API calls with that per-user key — so tool calls carry the rights of
+the OAuth-authenticated user, not of the shared bootstrap account.
+
 The legacy static token remains available with `MCP_AUTH_MODE=token` + `MCP_HTTP_TOKEN` (e.g.
 `openssl rand -hex 32`).
 

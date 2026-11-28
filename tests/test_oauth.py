@@ -10,6 +10,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from starlette.testclient import TestClient
 
 from dolibarr_mcp import dolibarr_mcp_server as srv
+from dolibarr_mcp import oauth
 from dolibarr_mcp.config import Config
 from dolibarr_mcp.oauth import InvalidTokenError, SmartAuthTokenValidator
 
@@ -322,3 +323,130 @@ def test_middleware_passes_options_and_wellknown(patched_jwks):
         assert client.options("/mcp").status_code != 401
         assert client.get("/.well-known/anything").status_code == 200
         # well-known paths bypass auth even when they hit the catch-all route
+
+
+# --- Per-user DOLIBARR_API_KEY after OAuth ----------------------------------
+
+
+def test_subject_user_id():
+    from dolibarr_mcp.oauth import subject_user_id
+
+    assert subject_user_id({"sub": "usr:42"}) == 42
+    assert subject_user_id({"sub": "acc:7"}) is None
+    assert subject_user_id({"sub": "usr:abc"}) is None
+    assert subject_user_id({}) is None
+
+
+class _StubResp:
+    status = 200
+
+    async def json(self):
+        return {"api_key": "user-key-123"}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _StubSession:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def get(self, url, headers=None):
+        assert url.endswith("/users/42")
+        assert headers["DOLAPIKEY"] == "bootstrap-key"
+        return _StubResp()
+
+
+@pytest.mark.asyncio
+async def test_resolve_dolibarr_api_key(monkeypatch):
+    monkeypatch.setattr(oauth.aiohttp, "ClientSession", _StubSession)
+    cache: dict[int, str] = {}
+    key = await oauth.resolve_dolibarr_api_key("https://erp.example.com/api/index.php", "bootstrap-key", 42, cache)
+    assert key == "user-key-123"
+    assert cache == {42: "user-key-123"}
+    # Cached: second call does not hit the network again.
+    cached = await oauth.resolve_dolibarr_api_key("https://erp.example.com/api/index.php", "bootstrap-key", 42, cache)
+    assert cached == "user-key-123"
+
+
+def test_middleware_sets_contextvar_with_resolved_key(patched_jwks, monkeypatch):
+    from dolibarr_mcp.oauth import current_oauth_api_key
+
+    key = patched_jwks
+    seen = {}
+
+    class RecordingSM(_DummySessionManager):
+        async def handle_request(self, scope, receive, send):
+            from starlette.responses import PlainTextResponse
+
+            seen["key"] = current_oauth_api_key.get()
+            await PlainTextResponse("ok")(scope, receive, send)
+
+    async def resolver(claims):
+        assert claims["sub"] == "usr:42"
+        return "user-key-xyz"
+
+    # Inject the resolver by building the middleware stack manually.
+    from dolibarr_mcp.oauth import OAuthAuthMiddleware
+
+    async def fetcher():
+        return _jwks(key.public_key())
+
+    validator = SmartAuthTokenValidator(issuer=ISSUER, jwks_fetcher=fetcher)
+    inner = RecordingSM()
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+
+    class EP:
+        async def __call__(self, scope, receive, send):
+            await inner.handle_request(scope, receive, send)
+
+    app = Starlette(routes=[Route("/{path:path}", EP(), methods=["POST"])])
+    app = OAuthAuthMiddleware(app, validator=validator, api_key_resolver=resolver)
+    token = _sign(key, _claims(sub="usr:42"))
+    with TestClient(app) as client:
+        r = client.post("/mcp", headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code == 200
+        assert seen["key"] == "user-key-xyz"
+    # Context var is reset after the request.
+    assert current_oauth_api_key.get() is None
+
+
+@pytest.mark.asyncio
+async def test_handle_call_tool_uses_oauth_api_key(monkeypatch):
+    from dolibarr_mcp.oauth import current_oauth_api_key
+
+    monkeypatch.setenv("DOLIBARR_URL", "https://erp.example.com")
+    monkeypatch.setenv("DOLIBARR_API_KEY", "bootstrap-key")
+    captured = {}
+
+    class DummyClient:
+        def __init__(self, config):
+            captured["api_key"] = config.api_key
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get_status(self):
+            return {"success": {"dolibarr_version": "21.0.0"}}
+
+    monkeypatch.setattr(srv, "DolibarrClient", DummyClient)
+    ctx = current_oauth_api_key.set("user-key-xyz")
+    try:
+        result = await srv.handle_call_tool("test_connection", {})
+    finally:
+        current_oauth_api_key.reset(ctx)
+    assert captured["api_key"] == "user-key-xyz"
+    assert result  # tool executed (success path returns a list of results)

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import json
 import time
 from typing import Any, Awaitable, Callable, Sequence
@@ -31,6 +32,49 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
+
+# DOLIBARR_API_KEY of the OAuth-authenticated user, set by OAuthAuthMiddleware
+# for the duration of the HTTP request so tool calls use the per-user key.
+current_oauth_api_key: contextvars.ContextVar[str | None] = contextvars.ContextVar("current_oauth_api_key", default=None)
+
+
+def subject_user_id(claims: dict) -> int | None:
+    """Extract the Dolibarr user rowid from a SmartAuth ``sub`` claim (``usr:<id>``)."""
+    sub = str(claims.get("sub", ""))
+    if not sub.startswith("usr:"):
+        return None
+    try:
+        return int(sub[4:])
+    except ValueError:
+        return None
+
+
+async def resolve_dolibarr_api_key(
+    dolibarr_url: str,
+    bootstrap_api_key: str,
+    user_id: int,
+    cache: dict,
+) -> str | None:
+    """Fetch the DOLIBARR_API_KEY (``llx_user.api_key``) of a Dolibarr user.
+
+    Uses the server's bootstrap key on ``GET /users/{id}`` (the REST API returns
+    the decrypted ``api_key`` field). Results are cached per user id in ``cache``.
+    """
+    if user_id in cache:
+        return cache[user_id]
+    url = f"{dolibarr_url.rstrip('/')}/users/{user_id}"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.get(url, headers={"DOLAPIKEY": bootstrap_api_key}) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+    except Exception:
+        return None
+    api_key = data.get("api_key") or None
+    if api_key:
+        cache[user_id] = api_key
+    return api_key
 
 
 class InvalidTokenError(Exception):
@@ -201,9 +245,11 @@ class OAuthAuthMiddleware:
     through unauthenticated so clients can discover the protection metadata.
     """
 
-    def __init__(self, app, validator: SmartAuthTokenValidator):
+    def __init__(self, app, validator: SmartAuthTokenValidator, api_key_resolver=None):
         self.app = app
         self.validator = validator
+        # Optional async callable claims -> per-user DOLIBARR_API_KEY (or None).
+        self.api_key_resolver = api_key_resolver
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] != "http" or scope.get("method") == "OPTIONS":
@@ -235,4 +281,13 @@ class OAuthAuthMiddleware:
             await response(scope, receive, send)
             return
         scope["oauth_claims"] = claims
+        if self.api_key_resolver is not None:
+            api_key = await self.api_key_resolver(claims)
+            if api_key:
+                ctx_token = current_oauth_api_key.set(api_key)
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    current_oauth_api_key.reset(ctx_token)
+                return
         await self.app(scope, receive, send)
