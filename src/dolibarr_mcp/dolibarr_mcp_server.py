@@ -44,6 +44,7 @@ from .oauth import (
     OAuthAuthMiddleware,
     SmartAuthTokenValidator,
     current_oauth_api_key,
+    fetch_userinfo_api_key,
     resolve_dolibarr_api_key,
     subject_user_id,
 )
@@ -3742,7 +3743,16 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
         # DOLIBARR_API_KEY so API calls run with that user's rights.
         api_key_cache: dict[int, str] = {}
 
-        async def resolve_user_api_key(claims):
+        userinfo_url = f"{config.effective_oauth_issuer}/oauth/userinfo"
+
+        async def resolve_user_api_key(claims, token):
+            # Prefer the user's own key exposed by SmartAuth userinfo (scope
+            # "dolibarr_api"): no bootstrap key needed. Fall back to resolving
+            # llx_user.api_key through the Dolibarr API with the bootstrap key.
+            sub = str(claims.get("sub", ""))
+            key = await fetch_userinfo_api_key(userinfo_url, token, sub, api_key_cache)
+            if key:
+                return key
             user_id = subject_user_id(claims)
             if user_id is None:
                 return None

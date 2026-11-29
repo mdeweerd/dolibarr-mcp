@@ -77,6 +77,34 @@ async def resolve_dolibarr_api_key(
     return api_key
 
 
+async def fetch_userinfo_api_key(
+    userinfo_url: str,
+    token: str,
+    cache_key: str,
+    cache: dict,
+) -> str | None:
+    """Fetch the ``dolibarr_api_key`` claim from the SmartAuth userinfo endpoint.
+
+    Lets tool calls use the OAuth-authenticated user's own DOLIBARR_API_KEY
+    without any bootstrap key. Results are cached per ``cache_key`` (the token
+    ``sub`` claim).
+    """
+    if cache_key in cache:
+        return cache[cache_key]
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.get(userinfo_url, headers={"Authorization": f"Bearer {token}"}) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+    except Exception:
+        return None
+    api_key = data.get("dolibarr_api_key") or None
+    if api_key:
+        cache[cache_key] = api_key
+    return api_key
+
+
 class InvalidTokenError(Exception):
     """Raised when a bearer token fails validation (RFC 6750 ``invalid_token``)."""
 
@@ -248,7 +276,7 @@ class OAuthAuthMiddleware:
     def __init__(self, app, validator: SmartAuthTokenValidator, api_key_resolver=None):
         self.app = app
         self.validator = validator
-        # Optional async callable claims -> per-user DOLIBARR_API_KEY (or None).
+        # Optional async callable (claims, token) -> per-user DOLIBARR_API_KEY (or None).
         self.api_key_resolver = api_key_resolver
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
@@ -282,7 +310,7 @@ class OAuthAuthMiddleware:
             return
         scope["oauth_claims"] = claims
         if self.api_key_resolver is not None:
-            api_key = await self.api_key_resolver(claims)
+            api_key = await self.api_key_resolver(claims, token)
             if api_key:
                 ctx_token = current_oauth_api_key.set(api_key)
                 try:

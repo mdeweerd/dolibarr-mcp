@@ -378,6 +378,64 @@ async def test_resolve_dolibarr_api_key(monkeypatch):
     assert cached == "user-key-123"
 
 
+class _StubUserinfoResp:
+    status = 200
+
+    async def json(self):
+        return {"sub": "usr:42", "dolibarr_api_key": "userinfo-key-456"}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _StubUserinfoSession:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def get(self, url, headers=None):
+        assert url == "https://smartauth.example.com/oauth/userinfo"
+        assert headers["Authorization"] == "Bearer tok-abc"
+        return _StubUserinfoResp()
+
+
+@pytest.mark.asyncio
+async def test_fetch_userinfo_api_key(monkeypatch):
+    monkeypatch.setattr(oauth.aiohttp, "ClientSession", _StubUserinfoSession)
+    cache: dict[str, str] = {}
+    key = await oauth.fetch_userinfo_api_key("https://smartauth.example.com/oauth/userinfo", "tok-abc", "usr:42", cache)
+    assert key == "userinfo-key-456"
+    assert cache == {"usr:42": "userinfo-key-456"}
+    # Cached: second call does not hit the network again.
+    cached = await oauth.fetch_userinfo_api_key("https://smartauth.example.com/oauth/userinfo", "tok-abc", "usr:42", cache)
+    assert cached == "userinfo-key-456"
+
+
+@pytest.mark.asyncio
+async def test_fetch_userinfo_api_key_missing_claim(monkeypatch):
+    class _NoKeyResp(_StubUserinfoResp):
+        async def json(self):
+            return {"sub": "usr:42"}
+
+    class _NoKeySession(_StubUserinfoSession):
+        def get(self, url, headers=None):
+            return _NoKeyResp()
+
+    monkeypatch.setattr(oauth.aiohttp, "ClientSession", _NoKeySession)
+    cache: dict[str, str] = {}
+    key = await oauth.fetch_userinfo_api_key("https://smartauth.example.com/oauth/userinfo", "tok-abc", "usr:42", cache)
+    assert key is None
+    assert not cache
+
+
 def test_middleware_sets_contextvar_with_resolved_key(patched_jwks, monkeypatch):
     from dolibarr_mcp.oauth import current_oauth_api_key
 
@@ -391,7 +449,7 @@ def test_middleware_sets_contextvar_with_resolved_key(patched_jwks, monkeypatch)
             seen["key"] = current_oauth_api_key.get()
             await PlainTextResponse("ok")(scope, receive, send)
 
-    async def resolver(claims):
+    async def resolver(claims, token):
         assert claims["sub"] == "usr:42"
         return "user-key-xyz"
 
