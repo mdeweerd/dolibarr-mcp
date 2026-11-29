@@ -204,7 +204,9 @@ via authorization code + PKCE or client credentials and send it as `Authorizatio
 The server validates each token offline against the issuer's JWKS (`<issuer>/.well-known/jwks.json`,
 derived from `DOLIBARR_URL` unless `OAUTH_ISSUER` is set): RS256 signature, `iss`, `exp`/`nbf`/`iat`,
 optional `aud` (`OAUTH_AUDIENCE`) and scopes (`OAUTH_REQUIRED_SCOPES`). It also publishes
-`/.well-known/oauth-protected-resource` (RFC 9728) so MCP clients can discover the authorization server.
+`/.well-known/oauth-protected-resource` (RFC 9728) so MCP clients can discover the authorization server;
+behind a reverse proxy set `MCP_PUBLIC_URL` so the published `resource` matches the public origin.
+See the dedicated [OAuth2 with SmartAuth guide](docs/oauth-smartauth.md) for a full deployment walk-through.
 The listener still refuses to bind a non-loopback interface without any authentication configured.
 
 After validation, the server resolves the authenticated user's own `DOLIBARR_API_KEY`
