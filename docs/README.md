@@ -5,5 +5,6 @@ the quickstart and branch into specialised guides as needed:
 
 - [Quickstart](quickstart.md) – installation and first run instructions for Linux, macOS and Windows
 - [Configuration](configuration.md) – environment variables consumed by the server
+- [OAuth2 with SmartAuth](oauth-smartauth.md) – HTTP transport authentication: dedicated portal, clients, per-user delegation
 - [Development](development.md) – running tests, optional Docker assets and contributor workflow
 - [API Coverage](api-reference.md) – overview of the Dolibarr REST resources exposed via MCP tools

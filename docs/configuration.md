@@ -19,7 +19,8 @@ development or configure the variables directly in the MCP host application that
 | `OAUTH_ISSUER`                       | SmartAuth issuer URL; empty = derived from `DOLIBARR_URL` (Dolibarr root URL).                                                                 |
 | `OAUTH_JWKS_URI`                     | JWKS endpoint; empty = `<OAUTH_ISSUER>/.well-known/jwks.json`.                                                                                 |
 | `OAUTH_AUDIENCE`                     | Expected `aud` claim (OAuth client_id of the MCP server in SmartAuth admin); empty = no audience check.                                        |
-| `OAUTH_REQUIRED_SCOPES`              | Comma-separated scopes required on access tokens (empty = none).                                                                               |
+| `OAUTH_REQUIRED_SCOPES`              | Comma-separated scopes required on access tokens (empty = none); also advertised as `scopes_supported` in the RFC 9728 resource metadata (default `openid` when empty). |
+| `MCP_PUBLIC_URL`                     | Public URL of the server as clients reach it; published as the RFC 9728 `resource` on `/.well-known/oauth-protected-resource`. Set it behind a reverse proxy (default: raw `http://host:port` binding). |
 | `MCP_HTTP_TOKEN`                     | Legacy static bearer token (`MCP_AUTH_MODE=token`); mandatory on non-loopback binds in that mode.                                              |
 | `MCP_CORS_ORIGINS`                   | Comma-separated allowed browser origins; empty disables CORS.                                                                                  |
 | `MCP_READ_ONLY`                      | `true` exposes only read tools.                                                                                                                |
