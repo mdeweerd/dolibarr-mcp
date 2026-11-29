@@ -731,6 +731,21 @@ def _all_tools():
                         "type": "integer",
                         "description": "Status (1=Active, 0=Inactive)",
                     },
+                    "idprof1": {
+                        "type": "string",
+                        "description": "Professional ID 1 (e.g. SIREN in France). Must be sent as idprof1, not 'siren': the API writes llx_societe.siren from the idprof1 property only",
+                    },
+                    "idprof2": {
+                        "type": "string",
+                        "description": "Professional ID 2 (e.g. SIRET in France). Must be sent as idprof2, not 'siret'",
+                    },
+                    "idprof3": {
+                        "type": "string",
+                        "description": "Professional ID 3 (e.g. APE/NAF code in France)",
+                    },
+                    "idprof4": {"type": "string", "description": "Professional ID 4"},
+                    "idprof5": {"type": "string", "description": "Professional ID 5"},
+                    "idprof6": {"type": "string", "description": "Professional ID 6"},
                 },
                 "required": ["customer_id"],
                 "additionalProperties": False,
