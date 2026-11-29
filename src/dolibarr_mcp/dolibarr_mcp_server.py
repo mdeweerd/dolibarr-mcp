@@ -639,9 +639,10 @@ def _all_tools():
         Tool(
             name="get_customers",
             description=(
-                "Get an unfiltered paginated list of customers/third parties from Dolibarr. "
-                "Intended for debugging or browsing only. DO NOT use this tool to search by name or alias "
-                "(use the dedicated search_* tools such as search_customers instead)."
+                "Get a paginated list of customers/third parties from Dolibarr, optionally filtered "
+                "by thirdparty type via 'client'. Intended for debugging or browsing. DO NOT use this "
+                "tool to search by name or alias (use the dedicated search_* tools such as "
+                "search_customers instead)."
             ),
             inputSchema={
                 "type": "object",
@@ -655,6 +656,11 @@ def _all_tools():
                         "type": "integer",
                         "description": "Page number, starting at 1 (default: 1)",
                         "default": 1,
+                    },
+                    "client": {
+                        "type": "integer",
+                        "enum": [0, 1, 2, 3],
+                        "description": "Filter on thirdparty type (llx_societe.client): 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect",
                     },
                 },
                 "additionalProperties": False,
@@ -3069,7 +3075,12 @@ async def handle_call_tool(name: str, arguments: dict):
 
             # Customer Management
             elif name == "get_customers":
-                result = await client.get_customers(limit=arguments.get("limit", 100), page=arguments.get("page", 1))
+                client_type = arguments.get("client")
+                if client_type is not None and client_type not in (0, 1, 2, 3):
+                    raise ValueError(f"Invalid client: {client_type!r} (expected 0, 1, 2 or 3)")
+                result = await client.get_customers(
+                    limit=arguments.get("limit", 100), page=arguments.get("page", 1), client=client_type
+                )
 
             elif name == "get_customer_by_id":
                 result = await client.get_customer_by_id(arguments["customer_id"])
