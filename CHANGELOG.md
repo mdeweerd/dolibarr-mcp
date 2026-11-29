@@ -24,6 +24,14 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   Enable locally with `pre-commit install`. Contributed by mdeweerd (#15 to #28).
 - GitHub Actions `pre-commit` workflow (`.github/workflows/pre-commit.yml`): runs all hooks on every pull
   request and on `main`, plus a `test` job running the test suite.
+- `search_invoice_lines`: search invoice lines (customer and/or supplier invoices) by description text,
+  e.g. to find purchases. `match='contains'` (default) is a case-insensitive substring match,
+  `match='exact'` a full-description match. Dolibarr has no global line search, so the most recent
+  invoices (up to `max_invoices` per type) are scanned; results carry `invoice_ref`/`invoice_id`/`socid`.
+
+- `get_projects`, `get_orders` and `get_interventions` accept a `ref` filter (prefix match on the object
+  number, sent as `sqlfilters=(t.ref:like:'X%')`); `get_documents` accepts `filename_contains` to filter
+  listed files by name (applied locally).
 - OAuth2 authentication for the HTTP listener, now the default access mode (`MCP_AUTH_MODE=oauth`):
   clients authenticate with an access token issued by the
   [SmartAuth](https://github.com/dolismartmaker/smartauth) module on the Dolibarr instance (authorization
