@@ -41,6 +41,7 @@ MCP_AUTH_MODE=oauth
 DOLIBARR_URL=https://dolibarr.example.com/api/index.php
 DOLIBARR_API_KEY=<bootstrap key, optional>
 OAUTH_ISSUER=https://auth.example.com
+OAUTH_REQUIRED_SCOPES=openid dolibarr_api
 MCP_PUBLIC_URL=https://mcp.example.com
 ```
 
@@ -56,6 +57,13 @@ Key variables (see [configuration.md](configuration.md) for the full list):
 
 `DOLIBARR_API_KEY` is optional in oauth mode (bootstrap/fallback only): without it, every OAuth user
 must carry an API key on their Dolibarr user card.
+
+`OAUTH_REQUIRED_SCOPES=openid dolibarr_api` (verified with LM Studio) is the recommended setting when
+the installed SmartAuth exposes the `dolibarr_api` scope: it is advertised as `scopes_supported`, so
+interactive clients request both scopes, and the token then carries `dolibarr_api` which enables the
+per-user delegation via the userinfo claim. Caveat: the list is also enforced on every access token,
+so machine-to-machine tokens issued without these scopes are rejected — leave the variable empty
+while using scope-less `client_credentials` clients.
 
 ## OAuth clients
 
