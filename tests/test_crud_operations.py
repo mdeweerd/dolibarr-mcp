@@ -105,6 +105,25 @@ class TestCRUDOperations:
         assert payload["idprof3"] == "4711Z"
 
     @pytest.mark.asyncio
+    async def test_get_customers_without_filter_sends_no_sqlfilters(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_customers(limit=50, page=2)
+        params = mock_request.call_args.kwargs["params"]
+        assert params["limit"] == 50
+        assert "sqlfilters" not in params
+
+    @pytest.mark.asyncio
+    async def test_get_customers_filters_on_client_type(self, client):
+        """client=N must translate to sqlfilters (t.client:=:N) on GET /thirdparties."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [{"id": 7, "client": 2}]
+            rows = await client.get_customers(client=2)
+        assert mock_request.call_args.args[1] == "thirdparties"
+        assert mock_request.call_args.kwargs["params"]["sqlfilters"] == "(t.client:=:2)"
+        assert rows == [{"id": 7, "client": 2}]
+
+    @pytest.mark.asyncio
     async def test_update_customer_passes_client_type_to_put(self, client):
         """The thirdparty type is llx_societe.client (0=Other, 1=Customer, 2=Prospect,
         3=Customer+Prospect); 'client' must reach the PUT payload unmodified (unlike

@@ -600,10 +600,16 @@ class DolibarrClient:
         result = await self.request("GET", "thirdparties", params=params)
         return result if isinstance(result, list) else []
 
-    async def get_customers(self, limit: int = 100, page: int = 1) -> List[Dict[str, Any]]:
-        """Get list of customers/third parties (``page`` starts at 1)."""
+    async def get_customers(self, limit: int = 100, page: int = 1, client: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Get list of customers/third parties (``page`` starts at 1).
+
+        ``client`` optionally filters on the thirdparty type (``llx_societe.client``:
+        0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect).
+        """
         params: Dict[str, Any] = {"limit": limit}
         self._apply_page(params, page)
+        if client is not None:
+            params["sqlfilters"] = f"(t.client:=:{int(client)})"
 
         result = await self.request("GET", "thirdparties", params=params)
         return result if isinstance(result, list) else []
