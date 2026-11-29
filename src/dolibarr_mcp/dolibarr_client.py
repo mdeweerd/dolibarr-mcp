@@ -1059,6 +1059,72 @@ class DolibarrClient:
             raise
         return result if isinstance(result, list) else []
 
+    async def search_invoice_lines(
+        self,
+        query: str,
+        invoice_type: str = "any",
+        match: str = "contains",
+        limit: int = 20,
+        max_invoices: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Search invoice lines (customer and/or supplier invoices) by description text.
+
+        Dolibarr has no global line-search endpoint, so the most recent invoices
+        (up to ``max_invoices`` per type) are listed and their lines scanned.
+        ``match='contains'`` is a case-insensitive substring match on the line
+        description, ``match='exact'`` a case-insensitive full match. Stops as
+        soon as ``limit`` matches are found.
+        """
+        if match not in ("contains", "exact"):
+            raise DolibarrValidationError(f"match must be 'contains' or 'exact', got {match!r}", status_code=400)
+        if invoice_type not in ("any", "customer", "supplier"):
+            raise DolibarrValidationError(
+                f"invoice_type must be 'any', 'customer' or 'supplier', got {invoice_type!r}", status_code=400
+            )
+        needle = query.strip().lower()
+        endpoints = []
+        if invoice_type in ("any", "customer"):
+            endpoints.append(("invoices", "customer"))
+        if invoice_type in ("any", "supplier"):
+            endpoints.append(("supplierinvoices", "supplier"))
+
+        matches: List[Dict[str, Any]] = []
+        for endpoint, kind in endpoints:
+            invoices = await self._get_list(endpoint, {"limit": max_invoices, "sortfield": "t.rowid", "sortorder": "DESC"})
+            for inv in invoices:
+                if len(matches) >= limit:
+                    return matches
+                try:
+                    lines = await self.request("GET", f"{endpoint}/{inv.get('id')}/lines")
+                except DolibarrAPIError as exc:
+                    if exc.status_code == 404:
+                        continue
+                    raise
+                line_rows: List[Dict[str, Any]] = lines if isinstance(lines, list) else []
+                for line in line_rows:
+                    desc = str(line.get("desc") or line.get("label") or "")
+                    hay = desc.strip().lower()
+                    if (match == "exact" and hay == needle) or (match == "contains" and needle in hay):
+                        matches.append(
+                            {
+                                "invoice_id": inv.get("id"),
+                                "invoice_ref": inv.get("ref"),
+                                "invoice_type": kind,
+                                "socid": inv.get("socid") or inv.get("fk_soc"),
+                                "line_id": line.get("id"),
+                                "desc": line.get("desc"),
+                                "subprice": line.get("subprice"),
+                                "qty": line.get("qty"),
+                                "tva_tx": line.get("tva_tx"),
+                                "total_ht": line.get("total_ht"),
+                                "total_ttc": line.get("total_ttc"),
+                                "fk_product": line.get("fk_product"),
+                            }
+                        )
+                        if len(matches) >= limit:
+                            return matches
+        return matches
+
     async def create_supplier_invoice(
         self,
         data: Optional[Dict[str, Any]] = None,
@@ -1620,11 +1686,13 @@ class DolibarrClient:
     # ORDER MANAGEMENT
     # ============================================================================
 
-    async def get_orders(self, limit: int = 100, status: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Get list of orders."""
+    async def get_orders(self, limit: int = 100, status: Optional[str] = None, ref: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Get list of orders. ``ref`` filters on the order number by prefix."""
         params: Dict[str, Any] = {"limit": limit}
         if status:
             params["status"] = status
+        if ref:
+            params["sqlfilters"] = f"(t.ref:like:'{self._escape_like_value(ref)}%')"
 
         result = await self.request("GET", "orders", params=params)
         return result if isinstance(result, list) else []
@@ -1705,12 +1773,16 @@ class DolibarrClient:
     # PROJECT MANAGEMENT
     # ============================================================================
 
-    async def get_projects(self, limit: int = 100, page: int = 1, status: Optional[int] = None) -> List[Dict[str, Any]]:
-        """Get list of projects (``page`` starts at 1)."""
+    async def get_projects(
+        self, limit: int = 100, page: int = 1, status: Optional[int] = None, ref: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Get list of projects (``page`` starts at 1). ``ref`` filters on the project number by prefix."""
         params: Dict[str, Any] = {"limit": limit}
         self._apply_page(params, page)
         if status is not None:
             params["status"] = status
+        if ref:
+            params["sqlfilters"] = f"(t.ref:like:'{self._escape_like_value(ref)}%')"
         result = await self.request("GET", "projects", params=params)
         return result if isinstance(result, list) else []
 
@@ -1927,10 +1999,12 @@ class DolibarrClient:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return int(parsed.astimezone(timezone.utc).timestamp())
 
-    async def get_interventions(self, limit: int = 100, page: int = 1) -> List[Dict[str, Any]]:
-        """Compact list of intervention sheets (``GET /interventions``)."""
+    async def get_interventions(self, limit: int = 100, page: int = 1, ref: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Compact list of intervention sheets (``GET /interventions``). ``ref`` filters on the sheet number by prefix."""
         params: Dict[str, Any] = {"limit": limit}
         self._apply_page(params, page)
+        if ref:
+            params["sqlfilters"] = f"(t.ref:like:'{self._escape_like_value(ref)}%')"
         rows = await self._get_list("interventions", params)
         return [self._compact_intervention(r) for r in rows]
 
@@ -2066,12 +2140,16 @@ class DolibarrClient:
         ref: Optional[str] = None,
         id: Optional[int] = None,
         subdir: Optional[str] = None,
+        filename_contains: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """List files attached to an object (GET /documents).
 
         A 404 "does not return any document" means the object has no attached
         file: return an empty list instead of raising. Moduleparts the listing
         endpoint does not implement (tax, bank, ...) raise as usual.
+        ``filename_contains`` filters the listed files on their name/label
+        (case-insensitive substring; the listing endpoint has no server-side
+        filename filter, so this is applied locally).
         """
         params: Dict[str, Any] = {"modulepart": modulepart}
         if ref:
@@ -2086,7 +2164,13 @@ class DolibarrClient:
             if exc.status_code == 404 and "does not return any document" in exc.message:
                 return []
             raise
-        return result if isinstance(result, list) else []
+        rows: List[Dict[str, Any]] = result if isinstance(result, list) else []
+        if filename_contains:
+            needle = filename_contains.lower()
+            rows = [
+                row for row in rows if needle in str(row.get("name") or row.get("label") or row.get("fullname") or "").lower()
+            ]
+        return rows
 
     @staticmethod
     def _file_op_modulepart(modulepart: str) -> str:

@@ -148,3 +148,78 @@ async def test_client_get_invoices_empty_result_on_404():
     error = DolibarrAPIError("Not Found", status_code=404)
     with patch.object(client, "request", AsyncMock(side_effect=error)):
         assert await client.get_invoices(customer_id=999) == []
+
+
+INVOICES = [{"id": 1, "ref": "FA2601-0001", "socid": 5}, {"id": 2, "ref": "FA2601-0002", "socid": 6}]
+SUPPLIER_INVOICES = [{"id": 9, "ref": "FF2601-0007", "socid": 42}]
+LINES = {
+    "invoices/1/lines": [
+        {"id": 11, "desc": "Achat fournitures bureau", "subprice": "10.00", "qty": 2, "total_ht": "20.00"},
+        {"id": 12, "desc": "Abonnement logiciel", "subprice": "49.00", "qty": 1, "total_ht": "49.00"},
+    ],
+    "invoices/2/lines": [{"id": 21, "desc": "Fournitures informatiques", "subprice": "99.00", "qty": 1}],
+    "supplierinvoices/9/lines": [{"id": 91, "desc": "Achat fournitures bureau", "subprice": "8.00", "qty": 5}],
+}
+
+
+def _request_router(endpoint, params=None, data=None):
+    async def _request(method, path, params=None, data=None):
+        if path in ("invoices", "supplierinvoices"):
+            return INVOICES if path == "invoices" else SUPPLIER_INVOICES
+        if path in LINES:
+            return LINES[path]
+        raise AssertionError(f"unexpected call: {method} {path}")
+
+    return _request
+
+
+@pytest.mark.asyncio
+async def test_search_invoice_lines_contains_matches_across_invoices():
+    client = DolibarrClient(_config())
+    with patch.object(client, "request", AsyncMock(side_effect=_request_router("x"))):
+        matches = await client.search_invoice_lines("fournitures", invoice_type="customer")
+    assert [(m["invoice_ref"], m["line_id"]) for m in matches] == [("FA2601-0001", 11), ("FA2601-0002", 21)]
+    assert all(m["invoice_type"] == "customer" for m in matches)
+    assert matches[0]["socid"] == 5
+
+
+@pytest.mark.asyncio
+async def test_search_invoice_lines_exact_requires_full_description():
+    client = DolibarrClient(_config())
+    with patch.object(client, "request", AsyncMock(side_effect=_request_router("x"))):
+        exact = await client.search_invoice_lines("Achat fournitures bureau", match="exact", invoice_type="customer")
+        partial = await client.search_invoice_lines("fournitures", match="exact", invoice_type="customer")
+    assert [m["line_id"] for m in exact] == [11]
+    assert partial == []
+
+
+@pytest.mark.asyncio
+async def test_search_invoice_lines_supplier_only_scans_supplier_endpoint():
+    client = DolibarrClient(_config())
+    seen = []
+
+    async def router(method, path, params=None, data=None):
+        seen.append(path)
+        return await _request_router("x")(method, path, params=params, data=data)
+
+    with patch.object(client, "request", AsyncMock(side_effect=router)):
+        matches = await client.search_invoice_lines("fournitures", invoice_type="supplier")
+    assert "invoices" not in seen
+    assert [(m["invoice_ref"], m["invoice_type"]) for m in matches] == [("FF2601-0007", "supplier")]
+
+
+@pytest.mark.asyncio
+async def test_search_invoice_lines_stops_at_limit():
+    client = DolibarrClient(_config())
+    with patch.object(client, "request", AsyncMock(side_effect=_request_router("x"))):
+        matches = await client.search_invoice_lines("fournitures", invoice_type="customer", limit=1)
+    assert len(matches) == 1
+
+
+@pytest.mark.asyncio
+async def test_search_invoice_lines_rejects_bad_match():
+    from dolibarr_mcp.dolibarr_client import DolibarrValidationError
+
+    client = DolibarrClient(_config())
+    with pytest.raises(DolibarrValidationError):
+        await client.search_invoice_lines("x", match="fuzzy")

@@ -557,6 +557,47 @@ def _all_tools():
             },
         ),
         Tool(
+            name="search_invoice_lines",
+            description=(
+                "Search invoice LINES (customer and/or supplier invoices) by description text, e.g. to find "
+                "purchases. match='contains' (default) is a case-insensitive substring match on the line "
+                "description, match='exact' requires the full description to equal the query. Dolibarr has no "
+                "global line search: the most recent invoices (up to max_invoices per type) are scanned and the "
+                "scan stops after 'limit' matches. Each result carries invoice_ref/invoice_id/socid to trace "
+                "the purchase back."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Text to look for in the invoice line description"},
+                    "match": {
+                        "type": "string",
+                        "enum": ["contains", "exact"],
+                        "description": "'contains' = substring match (approximate), 'exact' = full description match",
+                        "default": "contains",
+                    },
+                    "invoice_type": {
+                        "type": "string",
+                        "enum": ["customer", "supplier", "any"],
+                        "description": "Which invoices to scan (default: any = both)",
+                        "default": "any",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of matching lines returned (default: 20)",
+                        "default": 20,
+                    },
+                    "max_invoices": {
+                        "type": "integer",
+                        "description": "Maximum number of invoices scanned per type (default: 100)",
+                        "default": 100,
+                    },
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
             name="resolve_product_ref",
             description=(
                 "Resolve an exact product reference (ref) to a single product. Use this only when the exact reference "
@@ -1864,9 +1905,10 @@ def _all_tools():
         Tool(
             name="get_orders",
             description=(
-                "Get a paginated list of orders from Dolibarr, optionally filtered by status. "
-                "Use this for overviews or reporting. Not suitable for searching specific orders by customer, project "
-                "or reference (there is no server-side search here)."
+                "Get a paginated list of orders from Dolibarr, optionally filtered by status or by "
+                "order number (ref prefix). "
+                "Use this for overviews or reporting. Not suitable for searching specific orders by customer "
+                "or project (there is no server-side search here)."
             ),
             inputSchema={
                 "type": "object",
@@ -1879,6 +1921,10 @@ def _all_tools():
                     "status": {
                         "type": "string",
                         "description": "Order status filter",
+                    },
+                    "ref": {
+                        "type": "string",
+                        "description": "Filter on the order number by prefix (e.g. 'CO26' matches 'CO2601-0007')",
                     },
                 },
                 "additionalProperties": False,
@@ -2065,9 +2111,10 @@ def _all_tools():
         Tool(
             name="get_projects",
             description=(
-                "Get a paginated list of projects from Dolibarr, optionally filtered by status. "
+                "Get a paginated list of projects from Dolibarr, optionally filtered by status or by "
+                "project number (ref prefix). "
                 "Use this for overviews or when you need to iterate through project pages. "
-                "Do not use this to search for a project by name or reference (use search_projects instead)."
+                "Do not use this to search for a project by name (use search_projects instead)."
             ),
             inputSchema={
                 "type": "object",
@@ -2086,6 +2133,10 @@ def _all_tools():
                         "type": "integer",
                         "description": "Project status filter (e.g. 0=draft, 1=open, 2=closed)",
                         "default": 1,
+                    },
+                    "ref": {
+                        "type": "string",
+                        "description": "Filter on the project number by prefix (e.g. 'PJ26' matches 'PJ2601-0001')",
                     },
                 },
                 "additionalProperties": False,
@@ -2322,6 +2373,10 @@ def _all_tools():
                 "properties": {
                     "limit": {"type": "integer", "description": "Max rows (default 100)", "default": 100},
                     "page": {"type": "integer", "description": "Page, starts at 1 (default 1)", "default": 1},
+                    "ref": {
+                        "type": "string",
+                        "description": "Filter on the sheet number by prefix (e.g. 'FI26' matches 'FI2601-0042')",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -2467,6 +2522,10 @@ def _all_tools():
                         "type": "string",
                         "description": "Subdirectory identifying the files when no ref applies: "
                         "'{account_id}/statement/{num}' for 'bank' (statement number YYYYMM).",
+                    },
+                    "filename_contains": {
+                        "type": "string",
+                        "description": "Only files whose name/label contains this text (case-insensitive)",
                     },
                 },
                 "required": ["modulepart"],
@@ -2847,6 +2906,15 @@ async def handle_call_tool(name: str, arguments: dict):
                 sqlfilters = f"((t.nom:like:'%{query}%') OR (t.name_alias:like:'%{query}%'))"
                 result = await client.search_customers(sqlfilters=sqlfilters, limit=limit)
 
+            elif name == "search_invoice_lines":
+                result = await client.search_invoice_lines(
+                    query=arguments["query"],
+                    invoice_type=arguments.get("invoice_type", "any"),
+                    match=arguments.get("match", "contains"),
+                    limit=arguments.get("limit", 20),
+                    max_invoices=arguments.get("max_invoices", 100),
+                )
+
             elif name == "search_thirdparties":
                 query = _escape_sqlfilter(arguments["query"])
                 kind = arguments.get("kind", "any")
@@ -3162,7 +3230,9 @@ async def handle_call_tool(name: str, arguments: dict):
 
             # Order Management
             elif name == "get_orders":
-                result = await client.get_orders(limit=arguments.get("limit", 100), status=arguments.get("status"))
+                result = await client.get_orders(
+                    limit=arguments.get("limit", 100), status=arguments.get("status"), ref=arguments.get("ref")
+                )
 
             elif name == "get_order_by_id":
                 result = await client.get_order_by_id(arguments["order_id"])
@@ -3197,7 +3267,10 @@ async def handle_call_tool(name: str, arguments: dict):
             # Project Management
             elif name == "get_projects":
                 result = await client.get_projects(
-                    limit=arguments.get("limit", 100), page=arguments.get("page", 1), status=arguments.get("status")
+                    limit=arguments.get("limit", 100),
+                    page=arguments.get("page", 1),
+                    status=arguments.get("status"),
+                    ref=arguments.get("ref"),
                 )
 
             elif name == "get_project_by_id":
@@ -3260,7 +3333,9 @@ async def handle_call_tool(name: str, arguments: dict):
 
             # Interventions (fichinter)
             elif name == "get_interventions":
-                result = await client.get_interventions(limit=arguments.get("limit", 100), page=arguments.get("page", 1))
+                result = await client.get_interventions(
+                    limit=arguments.get("limit", 100), page=arguments.get("page", 1), ref=arguments.get("ref")
+                )
 
             elif name == "get_intervention":
                 result = await client.get_intervention(arguments["intervention_id"])
@@ -3315,6 +3390,8 @@ async def handle_call_tool(name: str, arguments: dict):
                     # The stored path embeds the numeric id: resolve whichever of ref/id is missing.
                     ref, obj_id = await _resolve_supplier_invoice_ref_id(client, ref, obj_id)
                 extra = {"subdir": arguments["subdir"]} if arguments.get("subdir") else {}
+                if arguments.get("filename_contains"):
+                    extra["filename_contains"] = arguments["filename_contains"]
                 try:
                     docs = await client.get_documents(modulepart, ref=ref, id=obj_id, **extra)
                 except DolibarrAPIError as exc:

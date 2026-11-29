@@ -124,6 +124,45 @@ class TestCRUDOperations:
         assert rows == [{"id": 7, "client": 2}]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "method, kwargs, endpoint",
+        [
+            ("get_orders", {"ref": "CO26"}, "orders"),
+            ("get_projects", {"ref": "PJ26"}, "projects"),
+            ("get_interventions", {"ref": "FI26"}, "interventions"),
+        ],
+    )
+    async def test_list_tools_filter_on_ref_prefix(self, client, method, kwargs, endpoint):
+        """ref='X' must translate to sqlfilters (t.ref:like:'X%') on the list endpoint."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await getattr(client, method)(**kwargs)
+        assert mock_request.call_args.args[1] == endpoint
+        assert mock_request.call_args.kwargs["params"]["sqlfilters"] == "(t.ref:like:'" + kwargs["ref"] + "%')"
+
+    @pytest.mark.asyncio
+    async def test_list_tools_without_ref_send_no_sqlfilters(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_orders()
+            await client.get_projects()
+            await client.get_interventions()
+        for call in mock_request.call_args_list:
+            assert "sqlfilters" not in call.kwargs["params"]
+
+    @pytest.mark.asyncio
+    async def test_get_documents_filters_on_filename(self, client):
+        """filename_contains filters the listed files locally (case-insensitive)."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [
+                {"name": "FA2601-0001.pdf", "fullname": "/srv/documents/facture/FA2601-0001/FA2601-0001.pdf"},
+                {"name": "factur-x.xml", "fullname": "/srv/documents/facture/FA2601-0001/factur-x.xml"},
+            ]
+            rows = await client.get_documents("invoice", ref="FA2601-0001", filename_contains="FACTUR-X")
+        assert mock_request.call_args.kwargs["params"]["ref"] == "FA2601-0001"
+        assert [r["name"] for r in rows] == ["factur-x.xml"]
+
+    @pytest.mark.asyncio
     async def test_update_customer_passes_client_type_to_put(self, client):
         """The thirdparty type is llx_societe.client (0=Other, 1=Customer, 2=Prospect,
         3=Customer+Prospect); 'client' must reach the PUT payload unmodified (unlike
