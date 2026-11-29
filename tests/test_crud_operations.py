@@ -89,6 +89,21 @@ class TestCRUDOperations:
             await client.create_customer(name="X", type=2, code_fournisseur="SU-MANUAL")
         assert mock_request.call_args.kwargs["data"]["code_fournisseur"] == "SU-MANUAL"
 
+    @pytest.mark.asyncio
+    async def test_update_customer_passes_idprof_fields_to_put(self, client):
+        """Dolibarr's PUT /thirdparties/{id} writes siren/siret from the idprof1/idprof2
+        properties (siren/siret keys are a silent no-op), so they must reach the payload."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"id": 1}
+            await client.update_customer(1, idprof1="123456789", idprof2="12345678900012", idprof3="4711Z")
+        call = mock_request.call_args
+        assert call.args[0] == "PUT"
+        assert call.args[1] == "thirdparties/1"
+        payload = call.kwargs["data"]
+        assert payload["idprof1"] == "123456789"
+        assert payload["idprof2"] == "12345678900012"
+        assert payload["idprof3"] == "4711Z"
+
     # Product CRUD Tests
 
     @pytest.mark.asyncio

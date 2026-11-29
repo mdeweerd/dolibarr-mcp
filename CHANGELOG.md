@@ -6,13 +6,14 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ## [Unreleased]
 
+### Changed
+
+- BREAKING: `dolibarr_raw_api` is no longer exposed by default. Clients that relied on the raw
+  passthrough tool must now set `MCP_ENABLE_RAW_API=true` to list and call it (it is also hidden in
+  `MCP_READ_ONLY` mode).
+
 ### Added
 
-- Pre-commit configuration (`.pre-commit-config.yaml`): mdformat, pre-commit-hooks, yamllint, codespell,
-  pyupgrade, bandit, autoflake, black, isort, flake8, pylint and mypy, every hook pinned by commit SHA.
-  Enable locally with `pre-commit install`. Contributed by mdeweerd (#15 to #28).
-- GitHub Actions `pre-commit` workflow (`.github/workflows/pre-commit.yml`): runs all hooks on every pull
-  request and on `main`, plus a `test` job running the test suite.
 - OAuth2 authentication for the HTTP listener, now the default access mode (`MCP_AUTH_MODE=oauth`):
   clients authenticate with an access token issued by the
   [SmartAuth](https://github.com/dolismartmaker/smartauth) module on the Dolibarr instance (authorization
@@ -23,25 +24,16 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   available with `MCP_AUTH_MODE=token` + `MCP_HTTP_TOKEN`. After OAuth validation the server resolves the
   authenticated user's own `llx_user.api_key` (bootstrap `DOLIBARR_API_KEY` on `GET /users/{id}`, cached
   per user) and runs Dolibarr API calls with that per-user key.
+
+- `update_customer` accepts `idprof1` to `idprof6` (strings, e.g. SIREN/SIRET/APE for France). Verified
+  against Dolibarr 24.0: `PUT /thirdparties/{id}` writes `llx_societe.siren`/`siret`/`ape` from the
+  `idprof1`/`idprof2`/`idprof3` properties, so the `idprof*` keys (as returned by GET) must be used —
+  `siren`/`siret` in the payload are a silent no-op.
+
 - GitHub Actions integration workflow (`.github/workflows/integration.yml`): runs `pytest -m integration`
   against a real Dolibarr instance (MariaDB service + demo dump + PHP built-in server). The Dolibarr
   tarball and demo dump are cached with `actions/cache` keyed on `DOLIBARR_TEST_REF`, so no Docker image
   is built and nothing is re-downloaded per pipeline. Setup scripts in `.github/scripts/`.
-- Integration tests for the MCP server itself (`tests/integration/test_mcp_server.py`): initialize over
-  STDIO, version reported, `get_status` through the server.
-- Dependabot configuration for pre-commit hooks and GitHub Actions (weekly).
-
-### Changed
-
-- Code formatted with black (line length 130) and isort; Markdown formatted with mdformat (wrap 105).
-- Pylint settings live in `pyproject.toml` (`[tool.pylint.messages_control]`) instead of per-file
-  pragmas.
-- Unused imports removed, type annotations completed so that mypy passes.
-
-### Fixed
-
-- `get_status` connection fallbacks used bare `except:` clauses, which also swallowed interruptions
-  (Ctrl-C, task cancellation); they now catch `Exception` only, and the final error keeps its cause.
 
 ## [1.4.0] - 2026-11-25
 
