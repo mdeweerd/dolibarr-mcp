@@ -1,6 +1,6 @@
 ---
 files: ^(.*\.(py|json|md|sh|yaml|cfg|txt))$
-exclude: ^(\.[^/]*cache/.*)$
+exclude: ^(\.[^/]*cache/.*|\.venv/.*)$
 repos:
   - repo: https://github.com/executablebooks/mdformat
     # Do this before other tools "fixing" the line endings
@@ -11,7 +11,7 @@ repos:
         entry: mdformat
         language: python
         # .agents/ skills are agent-consumed, not repo docs — keep them out of mdformat
-        exclude: ^\.agents/
+        exclude: ^(\.agents/|\.venv/)
         types: [markdown]
         args: [--wrap, '105', --number]
         additional_dependencies:
@@ -77,7 +77,9 @@ repos:
     rev: be256dab724687e8c3d7d6f52c1b263e2de6d439  # v1.0.6
     hooks:
       - id: python-bandit-vulnerability-check
-        args: [--recursive, ., --skip, 'B101,B104,B110']
+        # --recursive . scans everything, so exclude the venv explicitly (pre-commit's
+        # files/exclude filtering does not apply to the literal "." argument)
+        args: [--recursive, ., --exclude, './.venv', --skip, 'B101,B104,B110']
   - repo: https://github.com/PyCQA/autoflake
     rev: 6d9dd2716540ab776f29c7b896cd3052ef4619b2  # v2.4.0
     hooks:
