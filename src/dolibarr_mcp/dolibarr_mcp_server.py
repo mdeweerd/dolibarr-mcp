@@ -776,6 +776,10 @@ def _all_tools():
                     "idprof4": {"type": "string", "description": "Professional ID 4"},
                     "idprof5": {"type": "string", "description": "Professional ID 5"},
                     "idprof6": {"type": "string", "description": "Professional ID 6"},
+                    "client": {
+                        "type": "integer",
+                        "description": "Thirdparty type: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect (llx_societe.client). Send as 'client', not 'type': 'type' maps to customer/supplier.",
+                    },
                 },
                 "required": ["customer_id"],
                 "additionalProperties": False,

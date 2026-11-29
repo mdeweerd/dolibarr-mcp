@@ -25,6 +25,10 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   authenticated user's own `llx_user.api_key` (bootstrap `DOLIBARR_API_KEY` on `GET /users/{id}`, cached
   per user) and runs Dolibarr API calls with that per-user key.
 
+- `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
+  which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
+  customer/supplier flags (`client`/`fournisseur`), a different semantic.
+
 - `update_customer` accepts `idprof1` to `idprof6` (strings, e.g. SIREN/SIRET/APE for France). Verified
   against Dolibarr 24.0: `PUT /thirdparties/{id}` writes `llx_societe.siren`/`siret`/`ape` from the
   `idprof1`/`idprof2`/`idprof3` properties, so the `idprof*` keys (as returned by GET) must be used —

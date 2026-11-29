@@ -104,6 +104,19 @@ class TestCRUDOperations:
         assert payload["idprof2"] == "12345678900012"
         assert payload["idprof3"] == "4711Z"
 
+    @pytest.mark.asyncio
+    async def test_update_customer_passes_client_type_to_put(self, client):
+        """The thirdparty type is llx_societe.client (0=Other, 1=Customer, 2=Prospect,
+        3=Customer+Prospect); 'client' must reach the PUT payload unmodified (unlike
+        'type', which update_customer maps to the customer/supplier flags)."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"id": 1}
+            await client.update_customer(1, client=2)
+        call = mock_request.call_args
+        assert call.args[0] == "PUT"
+        assert call.args[1] == "thirdparties/1"
+        assert call.kwargs["data"] == {"client": 2}
+
     # Product CRUD Tests
 
     @pytest.mark.asyncio
