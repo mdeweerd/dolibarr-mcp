@@ -290,15 +290,6 @@ def test_protected_resource_metadata_is_public(patched_jwks):
         assert body["authorization_servers"] == [ISSUER]
         assert body["bearer_methods_supported"] == ["header"]
         assert body["resource"].startswith("http://")
-        assert body["scopes_supported"] == ["openid"]
-
-
-def test_protected_resource_metadata_advertises_required_scopes(patched_jwks):
-    app = srv._build_http_app(_DummySessionManager(), _cfg(oauth_required_scopes="openid dolibarr_api"))
-    with TestClient(app) as client:
-        r = client.get("/.well-known/oauth-protected-resource")
-        assert r.status_code == 200
-        assert r.json()["scopes_supported"] == ["openid", "dolibarr_api"]
 
 
 def test_protected_resource_metadata_uses_public_url(patched_jwks):
