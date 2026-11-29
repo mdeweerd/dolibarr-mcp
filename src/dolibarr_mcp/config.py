@@ -62,6 +62,17 @@ class Config(BaseSettings):
         default="",
     )
 
+    mcp_public_url: str = Field(
+        description=(
+            "Public URL of this MCP server as clients reach it, e.g. "
+            "https://mcp.example.com/. Published as the RFC 9728 'resource' "
+            "identifier on /.well-known/oauth-protected-resource so clients "
+            "behind a reverse proxy can validate the origin. Defaults to the "
+            "raw http://host:port binding."
+        ),
+        default="",
+    )
+
     mcp_auth_mode: str = Field(
         description=(
             "Authentication mode for the HTTP listener: 'oauth' (default) validates "
@@ -313,6 +324,13 @@ class Config(BaseSettings):
     def http_host_is_loopback(self) -> bool:
         """True when the HTTP listener is only reachable locally."""
         return self.mcp_http_host in {"127.0.0.1", "localhost", "::1"}
+
+    @property
+    def effective_public_url(self) -> str:
+        """Public resource URL: explicit MCP_PUBLIC_URL, else the raw binding."""
+        if self.mcp_public_url:
+            return self.mcp_public_url.rstrip("/") + "/"
+        return f"http://{self.mcp_http_host}:{self.mcp_http_port}/"
 
     @field_validator("mcp_http_port")
     @classmethod

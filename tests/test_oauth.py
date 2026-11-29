@@ -289,6 +289,15 @@ def test_protected_resource_metadata_is_public(patched_jwks):
         body = r.json()
         assert body["authorization_servers"] == [ISSUER]
         assert body["bearer_methods_supported"] == ["header"]
+        assert body["resource"].startswith("http://")
+
+
+def test_protected_resource_metadata_uses_public_url(patched_jwks):
+    app = srv._build_http_app(_DummySessionManager(), _cfg(mcp_public_url="https://mcp.example.com"))
+    with TestClient(app) as client:
+        r = client.get("/.well-known/oauth-protected-resource")
+        assert r.status_code == 200
+        assert r.json()["resource"] == "https://mcp.example.com/"
 
 
 def test_legacy_token_mode_still_works():

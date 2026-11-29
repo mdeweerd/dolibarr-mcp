@@ -3779,7 +3779,7 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
 
         await JSONResponse(
             {
-                "resource": f"http://{config.mcp_http_host}:{config.mcp_http_port}/",
+                "resource": config.effective_public_url,
                 "authorization_servers": [config.effective_oauth_issuer],
                 "bearer_methods_supported": ["header"],
             }
