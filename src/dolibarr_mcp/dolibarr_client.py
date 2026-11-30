@@ -631,6 +631,7 @@ class DolibarrClient:
         sort_order: Optional[str] = None,
         fields: Optional[List[str]] = None,
         town_contains: Optional[str] = None,
+        ids: Optional[List[int]] = None,
     ) -> List[Dict[str, Any]]:
         """Get list of customers/third parties (``page`` starts at 1).
 
@@ -643,7 +644,10 @@ class DolibarrClient:
         LOCALLY (case-insensitive substring) — it is the only way to find literal
         special characters ('(', '%', quotes) that SQL LIKE cannot match — and
         paginates internally until ``limit`` matches are found (``page`` ignored,
-        at most ``LOCAL_FILTER_MAX_PAGES`` upstream pages scanned).
+        at most ``LOCAL_FILTER_MAX_PAGES`` upstream pages scanned). ``ids``
+        restricts the list to the given rowids in ONE call (sqlfilters on
+        ``t.rowid``) — re-read a known batch instead of one get_customer_by_id
+        per record.
         """
         if fields:
             unknown = [f for f in fields if f not in self.CUSTOMER_LIST_FIELDS]
@@ -656,6 +660,12 @@ class DolibarrClient:
             filters.append(f"(t.client:=:{int(client)})")
         if idprof2_empty:
             filters.append("((t.siret:is:null) OR (t.siret:=:''))")
+        if ids is not None:
+            if not ids:
+                return []
+            rowids = [int(i) for i in ids]  # int() coerces: values can never inject SQL
+            filters.append("(" + " OR ".join(f"(t.rowid:=:{i})" for i in rowids) + ")")
+            params["limit"] = max(int(limit), len(rowids))
         if filters:
             params["sqlfilters"] = " AND ".join(filters)
         if sort_by is not None:
@@ -774,6 +784,8 @@ class DolibarrClient:
         "idprof4",
         "idprof5",
         "idprof6",
+        "note_private",
+        "note_public",
     )
 
     async def batch_update_customers(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
