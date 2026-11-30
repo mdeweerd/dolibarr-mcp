@@ -94,3 +94,86 @@ async def test_search_customers_apostrophe_becomes_like_wildcard(query):
         assert mock_instance.search_customers.call_args.kwargs["sqlfilters"] == (
             "((t.nom:like:'%O_BRIEN%') OR (t.name_alias:like:'%O_BRIEN%'))"
         )
+
+
+@pytest.mark.asyncio
+async def test_search_thirdparties_by_siren():
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.search_thirdparties = AsyncMock(return_value=[{"id": 7, "idprof1": "123456789"}])
+
+        result = await handle_call_tool("search_thirdparties", {"siren": "123456789"})
+
+        sqlfilters = mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"]
+        assert sqlfilters == "(t.idprof1:=:'123456789')"
+        assert "123456789" in result[0].text
+
+
+@pytest.mark.asyncio
+async def test_search_thirdparties_by_siret_with_kind():
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.search_thirdparties = AsyncMock(return_value=[])
+
+        await handle_call_tool("search_thirdparties", {"siret": "12345678900012", "kind": "customer"})
+
+        sqlfilters = mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"]
+        assert sqlfilters == "(t.idprof2:=:'12345678900012') AND (t.client:!=:0)"
+
+
+@pytest.mark.asyncio
+async def test_search_thirdparties_combines_query_siren_siret():
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.search_thirdparties = AsyncMock(return_value=[])
+
+        await handle_call_tool("search_thirdparties", {"query": "Acme", "siren": "123456789"})
+
+        sqlfilters = mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"]
+        assert "(t.idprof1:=:'123456789')" in sqlfilters
+        assert "t.nom:like:'%Acme%'" in sqlfilters
+        assert " AND " in sqlfilters
+
+
+@pytest.mark.asyncio
+async def test_search_thirdparties_escapes_injection_in_siren():
+    # A quote in siren/siret must not close the sqlfilters string.
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.search_thirdparties = AsyncMock(return_value=[])
+
+        await handle_call_tool("search_thirdparties", {"siren": "123' OR '1'='1"})
+
+        sqlfilters = mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"]
+        assert "'1'='1" not in sqlfilters
+        assert "(t.idprof1:=:'123_ OR _1_=_1')" == sqlfilters
+
+
+@pytest.mark.asyncio
+async def test_search_thirdparties_requires_a_criterion():
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+
+        result = await handle_call_tool("search_thirdparties", {"kind": "any"})
+
+        assert result.isError is True
+        assert "query, siren or siret" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_search_thirdparties_query_still_works_backward_compatible():
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.search_thirdparties = AsyncMock(return_value=[{"id": 1, "nom": "Acme"}])
+
+        await handle_call_tool("search_thirdparties", {"query": "Acme"})
+
+        assert mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"] == (
+            "((t.nom:like:'%Acme%') OR (t.name_alias:like:'%Acme%'))"
+        )
