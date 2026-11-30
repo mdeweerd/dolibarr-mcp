@@ -505,8 +505,10 @@ def _all_tools():
         Tool(
             name="search_thirdparties",
             description=(
-                "Search third parties by name or alias, including supplier-only companies that "
-                "search_customers may not reach. Use kind to restrict the classification: "
+                "Search third parties by name/alias, SIREN or SIRET — including supplier-only companies that "
+                "search_customers may not reach. At least one of query/siren/siret is required. Example for "
+                'deduplication before creating a record: {"siren": "123456789"} or {"siret": '
+                '"12345678900012"} match exactly on idprof1/idprof2. Use kind to restrict the classification: '
                 "'customer', 'supplier' or 'any' (default). Apostrophes in the query are matched "
                 'via a single-character wildcard, so "O\'BRIEN" matches "O\'BRIEN".'
             ),
@@ -516,6 +518,14 @@ def _all_tools():
                     "query": {
                         "type": "string",
                         "description": "Search term for name or alias",
+                    },
+                    "siren": {
+                        "type": "string",
+                        "description": "Exact SIREN (9 digits) to look up — sent as sqlfilters on t.idprof1",
+                    },
+                    "siret": {
+                        "type": "string",
+                        "description": "Exact SIRET (14 digits) to look up — sent as sqlfilters on t.idprof2",
                     },
                     "kind": {
                         "type": "string",
@@ -529,7 +539,6 @@ def _all_tools():
                         "default": 20,
                     },
                 },
-                "required": ["query"],
                 "additionalProperties": False,
             },
         ),
@@ -3020,12 +3029,24 @@ async def handle_call_tool(name: str, arguments: dict):
                 )
 
             elif name == "search_thirdparties":
-                query = _escape_sqlfilter(arguments["query"])
+                query_text = arguments.get("query")
+                siren = arguments.get("siren")
+                siret = arguments.get("siret")
+                if not (query_text or siren or siret):
+                    raise ValueError("Provide at least one of query, siren or siret")
                 kind = arguments.get("kind", "any")
                 limit = arguments.get("limit", 20)
                 if kind not in ("customer", "supplier", "any"):
                     raise ValueError(f"Invalid kind: {kind!r} (expected customer, supplier or any)")
-                sqlfilters = f"((t.nom:like:'%{query}%') OR (t.name_alias:like:'%{query}%'))"
+                conditions = []
+                if query_text:
+                    escaped = _escape_sqlfilter(str(query_text))
+                    conditions.append(f"((t.nom:like:'%{escaped}%') OR (t.name_alias:like:'%{escaped}%'))")
+                if siren:
+                    conditions.append(f"(t.idprof1:=:'{_escape_sqlfilter(str(siren))}')")
+                if siret:
+                    conditions.append(f"(t.idprof2:=:'{_escape_sqlfilter(str(siret))}')")
+                sqlfilters = " AND ".join(conditions)
                 if kind == "customer":
                     sqlfilters += " AND (t.client:!=:0)"
                 elif kind == "supplier":
