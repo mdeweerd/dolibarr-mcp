@@ -109,9 +109,18 @@ async def test_get_customers_combined_filters_accepted():
 
 @pytest.mark.asyncio
 async def test_search_thirdparties_by_siren_accepted():
-    """Exact SIREN lookup on idprof1 must be accepted (empty result is fine)."""
+    """Exact SIREN lookup on the t.siren column must be accepted.
+
+    A 404 ("not found" = empty result set) is fine; 400 bad syntax or 503
+    "Unknown column" would mean the filter itself was rejected.
+    """
     _config()
     async with mcp_session() as (session, _):
         result = await session.call_tool("search_thirdparties", {"siren": "000000000"})
-        payload = _tool_payload(result)
-        assert isinstance(payload, list)
+        if result.isError:
+            content = result.content[0]
+            assert isinstance(content, TextContent)
+            payload = json.loads(content.text)
+            assert payload.get("code") == 404, f"unexpected error: {payload}"
+        else:
+            assert isinstance(_tool_payload(result), list)
