@@ -66,6 +66,33 @@ def test_get_customers_schema_stays_backward_compatible():
         assert param in schema["properties"]
 
 
+def test_update_customer_schema_is_an_explicit_allowlist():
+    # FR-9.3: the writable fields are an explicit allowlist (additionalProperties: false),
+    # so no generic update path can be opened by accident.
+    tool = next(t for t in srv._all_tools() if t.name == "update_customer")
+    schema = tool.inputSchema
+    assert schema["additionalProperties"] is False
+    assert schema["required"] == ["customer_id"]
+    expected = {
+        "customer_id",
+        "name",
+        "email",
+        "phone",
+        "address",
+        "zip",
+        "town",
+        "status",
+        "idprof1",
+        "idprof2",
+        "idprof3",
+        "idprof4",
+        "idprof5",
+        "idprof6",
+        "client",
+    }
+    assert set(schema["properties"]) == expected
+
+
 def test_defaults_are_safe():
     cfg = _cfg()
     assert cfg.mcp_http_host == "127.0.0.1"

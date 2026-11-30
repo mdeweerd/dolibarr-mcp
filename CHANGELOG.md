@@ -58,6 +58,12 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   `idprof2`) projected locally to keep responses small. All new parameters are optional — existing calls
   are unchanged.
 
+- `update_customer` description now documents the explicit allowlist of correctable fields (FR-9.3):
+  `name`, `email`, `phone`, `address`, `zip`, `town`, `status`, `client`, `idprof1`-`idprof6` — enforced
+  by `additionalProperties: false` — and notes that the call returns the full updated third party for
+  verification without a second call. CRM data errors (wrong zip/town, misspelled name) can now be fixed
+  without the raw API.
+
 - `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
   which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
   customer/supplier flags (`client`/`fournisseur`), a different semantic.
