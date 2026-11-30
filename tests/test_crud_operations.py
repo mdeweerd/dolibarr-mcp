@@ -289,6 +289,45 @@ class TestCRUDOperations:
                 await client.batch_update_customers([{"name": "no id"}])
             mock_request.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_get_categories_sends_type_param(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [{"id": 7, "label": "Closed in Sirene", "type": 2}]
+            rows = await client.get_categories(type="thirdparty", limit=50)
+        assert mock_request.call_args.args[1] == "categories"
+        params = mock_request.call_args.kwargs["params"]
+        assert params["type"] == "thirdparty"
+        assert params["limit"] == 50
+        assert rows[0]["label"] == "Closed in Sirene"
+
+    @pytest.mark.asyncio
+    async def test_get_categories_empty_list_returns_empty(self, client):
+        """Dolibarr answers 404 when a filtered list is empty; _get_list maps it to []."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = DolibarrAPIError("No list found", status_code=404)
+            rows = await client.get_categories()
+        assert rows == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "action, method",
+        [("add", "POST"), ("remove", "DELETE")],
+    )
+    async def test_set_thirdparty_category_endpoint(self, client, action, method):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"success": True}
+            await client.set_thirdparty_category(42, 7, action=action)
+        call = mock_request.call_args
+        assert call.args[0] == method
+        assert call.args[1] == "categories/7/objects/thirdparty/42"
+
+    @pytest.mark.asyncio
+    async def test_set_thirdparty_category_rejects_bad_action(self, client):
+        with patch.object(client, "request") as mock_request:
+            with pytest.raises(ValueError, match="action"):
+                await client.set_thirdparty_category(42, 7, action="drop")
+            mock_request.assert_not_called()
+
     # Product CRUD Tests
 
     @pytest.mark.asyncio

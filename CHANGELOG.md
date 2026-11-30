@@ -62,6 +62,12 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   `siren`, `siret` is required — the SIREN/SIRET lookup is the deduplication step before creating any
   record. `query`-only calls are unchanged.
 
+- Category tagging (FR-9.4): `get_categories(type=thirdparty, query?)` lists tags (optional local label
+  filter) and `set_thirdparty_category(customer_id, category_id, action=add|remove)` links/unlinks a tag
+  on a third party via `POST|DELETE /categories/{id}/objects/thirdparty/{customer_id}`. Status
+  information (e.g. "closed in Sirene") now lives on the record itself instead of in local files.
+  `set_thirdparty_category` is a write tool, hidden in `MCP_READ_ONLY`.
+
 - `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
   which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
   customer/supplier flags (`client`/`fournisseur`), a different semantic.

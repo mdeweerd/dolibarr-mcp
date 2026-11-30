@@ -177,3 +177,46 @@ async def test_search_thirdparties_query_still_works_backward_compatible():
         assert mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"] == (
             "((t.nom:like:'%Acme%') OR (t.name_alias:like:'%Acme%'))"
         )
+
+
+@pytest.mark.asyncio
+async def test_get_categories_query_filters_labels_locally():
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.get_categories = AsyncMock(
+            return_value=[
+                {"id": 7, "label": "Closed in Sirene"},
+                {"id": 8, "label": "VIP"},
+            ]
+        )
+
+        result = await handle_call_tool("get_categories", {"type": "thirdparty", "query": "sirene"})
+
+        assert mock_instance.get_categories.call_args.kwargs["type"] == "thirdparty"
+        assert "Closed in Sirene" in result[0].text
+        assert "VIP" not in result[0].text
+
+
+@pytest.mark.asyncio
+async def test_set_thirdparty_category_dispatch():
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.set_thirdparty_category = AsyncMock(return_value={"success": True})
+
+        await handle_call_tool("set_thirdparty_category", {"customer_id": 42, "category_id": 7, "action": "add"})
+
+        mock_instance.set_thirdparty_category.assert_called_once_with(42, 7, action="add")
+
+
+@pytest.mark.asyncio
+async def test_set_thirdparty_category_rejects_bad_action():
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+
+        result = await handle_call_tool("set_thirdparty_category", {"customer_id": 42, "category_id": 7, "action": "drop"})
+
+        assert result.isError is True
+        mock_instance.set_thirdparty_category.assert_not_called()

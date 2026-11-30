@@ -23,6 +23,7 @@ def test_write_tool_detection():
         "delete_user",
         "add_invoice_line",
         "set_invoice_project",
+        "set_thirdparty_category",
         "validate_invoice",
         "create_invoice_draft",
         "dolibarr_raw_api",
