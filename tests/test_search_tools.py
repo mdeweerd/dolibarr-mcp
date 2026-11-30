@@ -107,7 +107,7 @@ async def test_search_thirdparties_by_siren():
         result = await handle_call_tool("search_thirdparties", {"siren": "123456789"})
 
         sqlfilters = mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"]
-        assert sqlfilters == "(t.idprof1:=:'123456789')"
+        assert sqlfilters == "(t.siren:=:'123456789')"
         assert "123456789" in result[0].text
 
 
@@ -121,7 +121,7 @@ async def test_search_thirdparties_by_siret_with_kind():
         await handle_call_tool("search_thirdparties", {"siret": "12345678900012", "kind": "customer"})
 
         sqlfilters = mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"]
-        assert sqlfilters == "(t.idprof2:=:'12345678900012') AND (t.client:!=:0)"
+        assert sqlfilters == "(t.siret:=:'12345678900012') AND (t.client:!=:0)"
 
 
 @pytest.mark.asyncio
@@ -134,7 +134,7 @@ async def test_search_thirdparties_combines_query_siren_siret():
         await handle_call_tool("search_thirdparties", {"query": "Acme", "siren": "123456789"})
 
         sqlfilters = mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"]
-        assert "(t.idprof1:=:'123456789')" in sqlfilters
+        assert "(t.siren:=:'123456789')" in sqlfilters
         assert "t.nom:like:'%Acme%'" in sqlfilters
         assert " AND " in sqlfilters
 
@@ -151,7 +151,7 @@ async def test_search_thirdparties_escapes_injection_in_siren():
 
         sqlfilters = mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"]
         assert "'1'='1" not in sqlfilters
-        assert "(t.idprof1:=:'123_ OR _1_=_1')" == sqlfilters
+        assert "(t.siren:=:'123_ OR _1_=_1')" == sqlfilters
 
 
 @pytest.mark.asyncio
@@ -252,4 +252,4 @@ async def test_search_thirdparties_siren_with_parens_is_neutralized():
         await handle_call_tool("search_thirdparties", {"siren": "123) OR (1=1"})
 
         sqlfilters = mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"]
-        assert sqlfilters == "(t.idprof1:=:'123_ OR _1=1')"
+        assert sqlfilters == "(t.siren:=:'123_ OR _1=1')"

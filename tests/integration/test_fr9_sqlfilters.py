@@ -67,12 +67,21 @@ def _tool_payload(result) -> Any:
 
 @pytest.mark.asyncio
 async def test_search_query_with_parentheses_does_not_400():
-    """A query containing parentheses must not make Dolibarr reject the sqlfilters."""
+    """A query containing parentheses must not make Dolibarr reject the sqlfilters.
+
+    A 404 ("not found" = empty result set) is acceptable; a 400 "Bad syntax of the
+    search string" is not.
+    """
     _config()
     async with mcp_session() as (session, _):
         result = await session.call_tool("search_thirdparties", {"query": "ACME (SARL)"})
-        payload = _tool_payload(result)  # raises if isError (e.g. HTTP 400 from Dolibarr)
-        assert isinstance(payload, list)
+        if result.isError:
+            content = result.content[0]
+            assert isinstance(content, TextContent)
+            payload = json.loads(content.text)
+            assert payload.get("code") == 404, f"unexpected error: {payload}"
+        else:
+            assert isinstance(_tool_payload(result), list)
 
 
 @pytest.mark.asyncio
