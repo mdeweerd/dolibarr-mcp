@@ -590,3 +590,54 @@ class TestMCPServerIntegration:
 if __name__ == "__main__":
     # Run tests with coverage
     pytest.main([__file__, "-v", "--cov=dolibarr_mcp", "--cov-report=term-missing"])
+
+    @pytest.mark.asyncio
+    async def test_get_customers_town_contains_filters_locally_across_pages(self, client):
+        """town_contains is a LOCAL substring filter: it finds literal '(', '%', quotes,
+        which SQL LIKE cannot match, and paginates internally until limit matches."""
+        with patch.object(client, "request") as mock_request:
+            page0 = [{"id": i, "town": "Ville (Test)" if i % 2 == 0 else "Plain"} for i in range(100)]
+            page1 = [{"id": 100, "town": 'Weird "%" Town'}]
+            mock_request.side_effect = [page0, page1, DolibarrAPIError("not found", status_code=404)]
+            rows = await client.get_customers(limit=10, town_contains="(")
+        assert len(rows) == 10  # limit of matches, not of scanned rows
+        assert all("(" in r["town"] for r in rows)
+        # auto-pagination used 0-based pages internally
+        pages_sent = [c.kwargs["params"]["page"] for c in mock_request.call_args_list]
+        assert pages_sent == [0, 1, 2]
+        # no sqlfilters involved in the local filter
+        assert all("sqlfilters" not in c.kwargs["params"] for c in mock_request.call_args_list)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("needle", ["(", "%", '"', ",", "'"])
+    async def test_get_customers_town_contains_matches_special_chars_literally(self, client, needle):
+        """Literal special characters are matched in Python, not through SQL LIKE."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [
+                {"id": 1, "town": "A (B)"},
+                {"id": 2, "town": "100% certain"},
+                {"id": 3, "town": 'Say "hi", ok'},
+                {"id": 4, "town": "O'Brien"},
+                {"id": 5, "town": "Plain"},
+            ]
+            rows = await client.get_customers(limit=100, town_contains=needle)
+        expected = {"(": [1], "%": [2], '"': [3], ",": [3], "'": [4]}[needle]
+        assert [r["id"] for r in rows] == expected
+
+    @pytest.mark.asyncio
+    async def test_get_customers_town_contains_stops_on_empty_page(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [[{"id": 1, "town": "X (Y)"}], []]
+            rows = await client.get_customers(limit=50, town_contains="(")
+        assert [r["id"] for r in rows] == [1]
+        assert mock_request.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_get_customers_town_contains_combines_with_server_filters(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [{"id": 1, "town": "Bastia (20)"}]
+            rows = await client.get_customers(client=0, town_contains="(", sort_by="id")
+        params = mock_request.call_args.kwargs["params"]
+        assert params["sqlfilters"] == "(t.client:=:0)"
+        assert params["sortfield"] == "t.rowid"
+        assert [r["id"] for r in rows] == [1]
