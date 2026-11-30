@@ -131,6 +131,11 @@ _SERVER_DOCS = {
         "invoice_list_max_limit": INVOICE_LIST_MAX_LIMIT,
         "batch_update_max_items": 200,
         "page_parameter_starts_at": 1,
+        "offset": "implicit: offset = (page-1) * limit — Dolibarr takes 'page' (0-based), the tools translate the 1-based page",
+        "has_more": (
+            "no flag is returned; page until a page returns fewer rows than 'limit' (or a 404 empty result) "
+            "— that means no more values"
+        ),
         "note": "Dolibarr list endpoints number pages from 0; the tools' page parameter starts at 1 and is translated.",
     },
     "quirks": [
@@ -846,6 +851,15 @@ def _all_tools():
                             ],
                         },
                         "description": "Optional allowlist of fields to return per row (applied locally after fetching, to keep responses small)",
+                    },
+                    "town_contains": {
+                        "type": "string",
+                        "description": (
+                            "Local case-insensitive substring filter on the town/city — the only way to find "
+                            "literal special characters ('(', '%', quotes) that SQL LIKE cannot match. When set, "
+                            "the tool paginates internally until 'limit' matches are found; 'page' is ignored. "
+                            'Example: {"town_contains": "("} lists all third parties whose town contains a parenthesis.'
+                        ),
                     },
                 },
                 "additionalProperties": False,
@@ -3466,6 +3480,7 @@ async def handle_call_tool(name: str, arguments: dict):
                     sort_by=sort_by,
                     sort_order=sort_order,
                     fields=arguments.get("fields"),
+                    town_contains=arguments.get("town_contains"),
                 )
 
             elif name == "get_customer_by_id":
