@@ -70,6 +70,11 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   where `result` is the full updated third party (verification without a second call). A failing item
   does not stop the batch. Registered as a write tool (`batch_` prefix), hidden in `MCP_READ_ONLY`.
 
+- `search_thirdparties` accepts optional `siren` and `siret` exact-match criteria (FR-9.2), sent as
+  escaped `sqlfilters` on `t.idprof1`/`t.idprof2` and ANDed with `query`/`kind`. At least one of `query`,
+  `siren`, `siret` is required — the SIREN/SIRET lookup is the deduplication step before creating any
+  record. `query`-only calls are unchanged.
+
 - `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
   which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
   customer/supplier flags (`client`/`fournisseur`), a different semantic.
