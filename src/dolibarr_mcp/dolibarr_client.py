@@ -634,7 +634,8 @@ class DolibarrClient:
 
         ``client`` optionally filters on the thirdparty type (``llx_societe.client``:
         0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect). ``idprof2_empty``
-        keeps only rows whose SIRET (``t.idprof2``) is NULL or ''. ``sort_by`` is one
+        keeps only rows whose SIRET (``t.siret`` — the DB column behind the idprof2
+        API property) is NULL or ''. ``sort_by`` is one
         of ``id``/``name``/``client``; ``fields`` projects each row locally onto the
         ``CUSTOMER_LIST_FIELDS`` allowlist.
         """
@@ -649,7 +650,7 @@ class DolibarrClient:
         if client is not None:
             filters.append(f"(t.client:=:{int(client)})")
         if idprof2_empty:
-            filters.append("((t.idprof2:is:null) OR (t.idprof2:=''))")
+            filters.append("((t.siret:is:null) OR (t.siret:=:''))")
         if filters:
             params["sqlfilters"] = " AND ".join(filters)
         if sort_by is not None:
