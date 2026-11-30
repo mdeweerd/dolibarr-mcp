@@ -124,6 +124,63 @@ class TestCRUDOperations:
         assert rows == [{"id": 7, "client": 2}]
 
     @pytest.mark.asyncio
+    async def test_get_customers_idprof2_empty_filter(self, client):
+        """idprof2_empty=True keeps rows whose SIRET (t.idprof2) is NULL or ''."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_customers(idprof2_empty=True)
+        sqlfilters = mock_request.call_args.kwargs["params"]["sqlfilters"]
+        assert "(t.idprof2:is:null)" in sqlfilters
+        assert "(t.idprof2:='')" in sqlfilters
+
+    @pytest.mark.asyncio
+    async def test_get_customers_combines_client_and_idprof2_empty(self, client):
+        """client and idprof2_empty filters are ANDed in one sqlfilters parameter."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_customers(client=0, idprof2_empty=True)
+        sqlfilters = mock_request.call_args.kwargs["params"]["sqlfilters"]
+        assert sqlfilters == "(t.client:=:0) AND ((t.idprof2:is:null) OR (t.idprof2:=''))"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "sort_by, sort_order, field, order",
+        [
+            ("id", "asc", "t.rowid", "ASC"),
+            ("id", "desc", "t.rowid", "DESC"),
+            ("name", None, "t.nom", "ASC"),
+            ("client", "desc", "t.client", "DESC"),
+        ],
+    )
+    async def test_get_customers_sort_params(self, client, sort_by, sort_order, field, order):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_customers(sort_by=sort_by, sort_order=sort_order)
+        params = mock_request.call_args.kwargs["params"]
+        assert params["sortfield"] == field
+        assert params["sortorder"] == order
+
+    @pytest.mark.asyncio
+    async def test_get_customers_rejects_unknown_sort_by(self, client):
+        with pytest.raises(ValueError, match="sort_by"):
+            await client.get_customers(sort_by="rowid; DROP TABLE llx_societe")  # must never reach the API
+
+    @pytest.mark.asyncio
+    async def test_get_customers_fields_projection(self, client):
+        """fields projects each row locally onto the allowlist; extra keys are dropped."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [
+                {"id": 1, "name": "ACME", "address": "1 rue de la Paix", "idprof2": "12345678900012", "internal_note": "x"}
+            ]
+            rows = await client.get_customers(fields=["id", "name", "idprof2"])
+        assert rows == [{"id": 1, "name": "ACME", "idprof2": "12345678900012"}]
+
+    @pytest.mark.asyncio
+    async def test_get_customers_rejects_unknown_field(self, client):
+        with pytest.raises(ValueError, match="Unknown fields"):
+            await client.get_customers(fields=["id", "password"])
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "method, kwargs, endpoint",
         [

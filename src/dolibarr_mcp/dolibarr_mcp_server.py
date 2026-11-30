@@ -710,10 +710,12 @@ def _all_tools():
         Tool(
             name="get_customers",
             description=(
-                "Get a paginated list of customers/third parties from Dolibarr, optionally filtered "
-                "by thirdparty type via 'client'. Intended for debugging or browsing. DO NOT use this "
-                "tool to search by name or alias (use the dedicated search_* tools such as "
-                "search_customers instead)."
+                "Get a paginated list of customers/third parties from Dolibarr with server-side filters. "
+                'All parameters are optional; example: {"client": 0, "idprof2_empty": true, "sort_by": "id", '
+                '"fields": ["id", "name", "idprof2"]} lists type-0 records still missing their SIRET, smallest id '
+                "first, returning only id/name/idprof2. 'client' is the thirdparty type: 0=Other, 1=Customer, "
+                "2=Prospect, 3=Customer+Prospect. 'idprof2_empty' keeps rows whose SIRET (idprof2) is empty. "
+                "DO NOT use this tool to search by name or SIREN/SIRET (use search_customers / search_thirdparties)."
             ),
             inputSchema={
                 "type": "object",
@@ -732,6 +734,43 @@ def _all_tools():
                         "type": "integer",
                         "enum": [0, 1, 2, 3],
                         "description": "Filter on thirdparty type (llx_societe.client): 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect",
+                    },
+                    "idprof2_empty": {
+                        "type": "boolean",
+                        "description": "If true, only return third parties whose SIRET (idprof2) is empty (NULL or '') — records still missing their SIRET",
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["id", "name", "client"],
+                        "description": "Sort field, sent server-side: id=t.rowid, name=t.nom, client=t.client",
+                    },
+                    "sort_order": {
+                        "type": "string",
+                        "enum": ["asc", "desc"],
+                        "description": "Sort order (default: asc)",
+                        "default": "asc",
+                    },
+                    "fields": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "id",
+                                "ref",
+                                "name",
+                                "address",
+                                "zip",
+                                "town",
+                                "client",
+                                "status",
+                                "email",
+                                "phone",
+                                "code_client",
+                                "idprof1",
+                                "idprof2",
+                            ],
+                        },
+                        "description": "Optional allowlist of fields to return per row (applied locally after fetching, to keep responses small)",
                     },
                 },
                 "additionalProperties": False,
@@ -2978,8 +3017,20 @@ async def handle_call_tool(name: str, arguments: dict):
                 client_type = arguments.get("client")
                 if client_type is not None and client_type not in (0, 1, 2, 3):
                     raise ValueError(f"Invalid client: {client_type!r} (expected 0, 1, 2 or 3)")
+                sort_by = arguments.get("sort_by")
+                if sort_by is not None and sort_by not in ("id", "name", "client"):
+                    raise ValueError(f"Invalid sort_by: {sort_by!r} (expected id, name or client)")
+                sort_order = arguments.get("sort_order", "asc")
+                if sort_order not in ("asc", "desc"):
+                    raise ValueError(f"Invalid sort_order: {sort_order!r} (expected asc or desc)")
                 result = await client.get_customers(
-                    limit=arguments.get("limit", 100), page=arguments.get("page", 1), client=client_type
+                    limit=arguments.get("limit", 100),
+                    page=arguments.get("page", 1),
+                    client=client_type,
+                    idprof2_empty=arguments.get("idprof2_empty"),
+                    sort_by=sort_by,
+                    sort_order=sort_order,
+                    fields=arguments.get("fields"),
                 )
 
             elif name == "get_customer_by_id":

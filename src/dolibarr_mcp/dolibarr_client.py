@@ -600,19 +600,68 @@ class DolibarrClient:
         result = await self.request("GET", "thirdparties", params=params)
         return result if isinstance(result, list) else []
 
-    async def get_customers(self, limit: int = 100, page: int = 1, client: Optional[int] = None) -> List[Dict[str, Any]]:
+    # Allowlist of thirdparty fields that ``get_customers(fields=...)`` may project.
+    CUSTOMER_LIST_FIELDS = (
+        "id",
+        "ref",
+        "name",
+        "address",
+        "zip",
+        "town",
+        "client",
+        "status",
+        "email",
+        "phone",
+        "code_client",
+        "idprof1",
+        "idprof2",
+    )
+    # Sortable list fields mapped to their llx_societe column.
+    CUSTOMER_SORT_FIELDS = {"id": "t.rowid", "name": "t.nom", "client": "t.client"}
+
+    async def get_customers(
+        self,
+        limit: int = 100,
+        page: int = 1,
+        client: Optional[int] = None,
+        idprof2_empty: Optional[bool] = None,
+        sort_by: Optional[str] = None,
+        sort_order: Optional[str] = None,
+        fields: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
         """Get list of customers/third parties (``page`` starts at 1).
 
         ``client`` optionally filters on the thirdparty type (``llx_societe.client``:
-        0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect).
+        0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect). ``idprof2_empty``
+        keeps only rows whose SIRET (``t.idprof2``) is NULL or ''. ``sort_by`` is one
+        of ``id``/``name``/``client``; ``fields`` projects each row locally onto the
+        ``CUSTOMER_LIST_FIELDS`` allowlist.
         """
+        if fields:
+            unknown = [f for f in fields if f not in self.CUSTOMER_LIST_FIELDS]
+            if unknown:
+                raise ValueError(f"Unknown fields: {unknown} (allowlist: {list(self.CUSTOMER_LIST_FIELDS)})")
+
         params: Dict[str, Any] = {"limit": limit}
         self._apply_page(params, page)
+        filters = []
         if client is not None:
-            params["sqlfilters"] = f"(t.client:=:{int(client)})"
+            filters.append(f"(t.client:=:{int(client)})")
+        if idprof2_empty:
+            filters.append("((t.idprof2:is:null) OR (t.idprof2:=''))")
+        if filters:
+            params["sqlfilters"] = " AND ".join(filters)
+        if sort_by is not None:
+            if sort_by not in self.CUSTOMER_SORT_FIELDS:
+                raise ValueError(f"Invalid sort_by: {sort_by!r} (expected one of {sorted(self.CUSTOMER_SORT_FIELDS)})")
+            params["sortfield"] = self.CUSTOMER_SORT_FIELDS[sort_by]
+            params["sortorder"] = "DESC" if sort_order == "desc" else "ASC"
 
         result = await self.request("GET", "thirdparties", params=params)
-        return result if isinstance(result, list) else []
+        rows: List[Dict[str, Any]] = result if isinstance(result, list) else []
+        if fields:
+            rows = [{key: row[key] for key in fields if key in row} for row in rows]
+        return rows
 
     async def get_customer_by_id(self, customer_id: int) -> Dict[str, Any]:
         """Get specific customer by ID."""
