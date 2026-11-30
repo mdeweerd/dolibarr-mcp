@@ -614,11 +614,11 @@ def _all_tools():
                     },
                     "siren": {
                         "type": "string",
-                        "description": "Exact SIREN (9 digits) to look up — sent as sqlfilters on t.idprof1",
+                        "description": "Exact SIREN (9 digits) to look up — sent as sqlfilters on the t.siren column (the DB column behind the idprof1 API property)",
                     },
                     "siret": {
                         "type": "string",
-                        "description": "Exact SIRET (14 digits) to look up — sent as sqlfilters on t.idprof2",
+                        "description": "Exact SIRET (14 digits) to look up — sent as sqlfilters on the t.siret column (the DB column behind the idprof2 API property)",
                     },
                     "kind": {
                         "type": "string",
@@ -3221,9 +3221,9 @@ async def handle_call_tool(name: str, arguments: dict):
                     escaped = _escape_sqlfilter(str(query_text))
                     conditions.append(f"((t.nom:like:'%{escaped}%') OR (t.name_alias:like:'%{escaped}%'))")
                 if siren:
-                    conditions.append(f"(t.idprof1:=:'{_escape_sqlfilter(str(siren))}')")
+                    conditions.append(f"(t.siren:=:'{_escape_sqlfilter(str(siren))}')")
                 if siret:
-                    conditions.append(f"(t.idprof2:=:'{_escape_sqlfilter(str(siret))}')")
+                    conditions.append(f"(t.siret:=:'{_escape_sqlfilter(str(siret))}')")
                 sqlfilters = " AND ".join(conditions)
                 if kind == "customer":
                     sqlfilters += " AND (t.client:!=:0)"

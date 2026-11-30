@@ -86,6 +86,14 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   Typed pagination via `get_customers` (`sort_by`/`sort_order`/`fields`/`limit`/`page`) covers the review
   workflow.
 
+- sqlfilters fixes verified against the real parser on Dolibarr 21.0.0 (CI): criterion syntax is
+  `(field:op:'value')` with TWO colons — the `idprof2_empty` filter used `(t.idprof2:='')` and made the
+  whole combined filter fail with 400 "Bad syntax of the search string"; grouping parentheses and OR are
+  accepted, only a parenthesis inside a value is refused. `idprof2_empty` now uses
+  `((t.siret:is:null) OR (t.siret:=:''))` and `search_thirdparties` siren/siret filter on
+  `t.siren`/`t.siret` (real `llx_societe` columns on 21.0.0 and 24.0.4; `idprof1`/`idprof2` are API
+  property names only and returned 503 "Unknown column").
+
 - `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
   which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
   customer/supplier flags (`client`/`fournisseur`), a different semantic.
