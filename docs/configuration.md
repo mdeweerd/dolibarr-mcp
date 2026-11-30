@@ -3,28 +3,28 @@
 The Dolibarr MCP server reads configuration from environment variables. Use a `.env` file during
 development or configure the variables directly in the MCP host application that will launch the server.
 
-| Variable                             | Description                                                                                                                                    |
-| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DOLIBARR_URL` / `DOLIBARR_SHOP_URL` | Base API URL, e.g. `https://your-dolibarr.example.com/api/index.php` (legacy configs that still export `DOLIBARR_BASE_URL` are also honoured). |
-| `DOLIBARR_API_KEY`                   | Personal Dolibarr API token assigned to your user.                                                                                             |
-| `LOG_LEVEL`                          | Optional logging level (`INFO`, `DEBUG`, `WARNING`, …).                                                                                        |
-| `ALLOW_REF_AUTOGEN`                  | When `true`, the wrapper auto-generates missing `ref` values for create operations.                                                            |
-| `REF_AUTOGEN_PREFIX`                 | Prefix used for generated references (default `AUTO`).                                                                                         |
-| `DEBUG_MODE`                         | When `true`, request/response bodies are logged without secrets.                                                                               |
-| `MAX_RETRIES`                        | Retries for transient HTTP errors (default `2`).                                                                                               |
-| `RETRY_BACKOFF_SECONDS`              | Base backoff for retries (default `0.5`).                                                                                                      |
-| `MCP_TRANSPORT`                      | `stdio` (default) or `http` for the Streamable HTTP listener.                                                                                  |
-| `MCP_HTTP_HOST` / `MCP_HTTP_PORT`    | Bind address and port of the HTTP listener (default `127.0.0.1:8080`).                                                                         |
-| `MCP_AUTH_MODE`                      | HTTP authentication: `oauth` (default, SmartAuth OAuth2 tokens) or `token` (legacy static bearer).                                             |
-| `OAUTH_ISSUER`                       | SmartAuth issuer URL; empty = derived from `DOLIBARR_URL` (Dolibarr root URL).                                                                 |
-| `OAUTH_JWKS_URI`                     | JWKS endpoint; empty = `<OAUTH_ISSUER>/.well-known/jwks.json`.                                                                                 |
-| `OAUTH_AUDIENCE`                     | Expected `aud` claim (OAuth client_id of the MCP server in SmartAuth admin); empty = no audience check.                                        |
-| `OAUTH_REQUIRED_SCOPES`              | Comma-separated scopes required on access tokens (empty = none); also advertised as `scopes_supported` in the RFC 9728 resource metadata (default `openid` when empty). |
+| Variable                             | Description                                                                                                                                                                                             |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DOLIBARR_URL` / `DOLIBARR_SHOP_URL` | Base API URL, e.g. `https://your-dolibarr.example.com/api/index.php` (legacy configs that still export `DOLIBARR_BASE_URL` are also honoured).                                                          |
+| `DOLIBARR_API_KEY`                   | Personal Dolibarr API token assigned to your user.                                                                                                                                                      |
+| `LOG_LEVEL`                          | Optional logging level (`INFO`, `DEBUG`, `WARNING`, …).                                                                                                                                                 |
+| `ALLOW_REF_AUTOGEN`                  | When `true`, the wrapper auto-generates missing `ref` values for create operations.                                                                                                                     |
+| `REF_AUTOGEN_PREFIX`                 | Prefix used for generated references (default `AUTO`).                                                                                                                                                  |
+| `DEBUG_MODE`                         | When `true`, request/response bodies are logged without secrets.                                                                                                                                        |
+| `MAX_RETRIES`                        | Retries for transient HTTP errors (default `2`).                                                                                                                                                        |
+| `RETRY_BACKOFF_SECONDS`              | Base backoff for retries (default `0.5`).                                                                                                                                                               |
+| `MCP_TRANSPORT`                      | `stdio` (default) or `http` for the Streamable HTTP listener.                                                                                                                                           |
+| `MCP_HTTP_HOST` / `MCP_HTTP_PORT`    | Bind address and port of the HTTP listener (default `127.0.0.1:8080`).                                                                                                                                  |
+| `MCP_AUTH_MODE`                      | HTTP authentication: `oauth` (default, SmartAuth OAuth2 tokens) or `token` (legacy static bearer).                                                                                                      |
+| `OAUTH_ISSUER`                       | SmartAuth issuer URL; empty = derived from `DOLIBARR_URL` (Dolibarr root URL).                                                                                                                          |
+| `OAUTH_JWKS_URI`                     | JWKS endpoint; empty = `<OAUTH_ISSUER>/.well-known/jwks.json`.                                                                                                                                          |
+| `OAUTH_AUDIENCE`                     | Expected `aud` claim (OAuth client_id of the MCP server in SmartAuth admin); empty = no audience check.                                                                                                 |
+| `OAUTH_REQUIRED_SCOPES`              | Comma-separated scopes required on access tokens (empty = none); also advertised as `scopes_supported` in the RFC 9728 resource metadata (default `openid` when empty).                                 |
 | `MCP_PUBLIC_URL`                     | Public URL of the server as clients reach it; published as the RFC 9728 `resource` on `/.well-known/oauth-protected-resource`. Set it behind a reverse proxy (default: raw `http://host:port` binding). |
-| `MCP_HTTP_TOKEN`                     | Legacy static bearer token (`MCP_AUTH_MODE=token`); mandatory on non-loopback binds in that mode.                                              |
-| `MCP_CORS_ORIGINS`                   | Comma-separated allowed browser origins; empty disables CORS.                                                                                  |
-| `MCP_READ_ONLY`                      | `true` exposes only read tools.                                                                                                                |
-| `MCP_ENABLE_RAW_API`                 | `true` exposes the `dolibarr_raw_api` escape-hatch tool.                                                                                       |
+| `MCP_HTTP_TOKEN`                     | Legacy static bearer token (`MCP_AUTH_MODE=token`); mandatory on non-loopback binds in that mode.                                                                                                       |
+| `MCP_CORS_ORIGINS`                   | Comma-separated allowed browser origins; empty disables CORS.                                                                                                                                           |
+| `MCP_READ_ONLY`                      | `true` exposes only read tools.                                                                                                                                                                         |
+| `MCP_ENABLE_RAW_API`                 | `true` exposes the `dolibarr_raw_api` escape-hatch tool.                                                                                                                                                |
 
 ## Example `.env`
 
