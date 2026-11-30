@@ -829,7 +829,14 @@ def _all_tools():
         ),
         Tool(
             name="update_customer",
-            description="Update an existing customer",
+            description=(
+                "Update an existing customer/third party. Only customer_id is required; every other argument is "
+                'optional and only the sent fields are updated. Example: {"customer_id": 42, "zip": "20200", '
+                '"town": "Bastia"} fixes a postal code/city. Correctable fields: name, email, phone, address, '
+                "zip, town, status (1=Active, 0=Inactive), client (thirdparty type: 0=Other, 1=Customer, 2=Prospect, "
+                "3=Customer+Prospect), idprof1 (SIREN), idprof2 (SIRET), idprof3 (APE/NAF), idprof4-6. The call "
+                "returns the FULL updated third party, so the result can be verified without a second call."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
