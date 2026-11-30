@@ -79,3 +79,52 @@ def test_feedback_and_get_docs_are_read_tools():
     # They never modify Dolibarr: visible even in MCP_READ_ONLY.
     assert not srv.is_write_tool("feedback")
     assert not srv.is_write_tool("get_docs")
+
+
+@pytest.mark.asyncio
+async def test_raw_api_call_logged_with_identifiers_only(monkeypatch, caplog):
+    # FR-9.9: the journal carries method + endpoint (+ reason) — never params/data payloads.
+    monkeypatch.setenv("DOLIBARR_URL", "https://erp.example.com")
+    monkeypatch.setenv("DOLIBARR_API_KEY", "k")
+    monkeypatch.setenv("MCP_ENABLE_RAW_API", "true")
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.dolibarr_raw_api = AsyncMock(return_value={"ok": True})
+
+        with caplog.at_level(logging.WARNING, logger="dolibarr_mcp.dolibarr_mcp_server"):
+            await handle_call_tool(
+                "dolibarr_raw_api",
+                {
+                    "method": "PUT",
+                    "endpoint": "thirdparties/42",
+                    "params": {"api_key_hint": "s3cret-value"},
+                    "data": {"name": "ACME"},
+                    "confirmation_reason": "fix zip on record 42",
+                },
+            )
+
+        # the API call itself still receives params/data, but not confirmation_reason
+        call_kwargs = mock_instance.dolibarr_raw_api.call_args.kwargs
+        assert call_kwargs["params"] == {"api_key_hint": "s3cret-value"}
+        assert "confirmation_reason" not in call_kwargs
+
+        raw_lines = [r for r in caplog.records if "raw_api_call" in r.getMessage()]
+        assert len(raw_lines) == 1
+        message = raw_lines[0].getMessage()
+        assert "s3cret-value" not in message
+        logged = json.loads(message.split("raw_api_call ", 1)[1])
+        assert logged == {
+            "method": "PUT",
+            "endpoint": "thirdparties/42",
+            "confirmation_reason": "fix zip on record 42",
+        }
+        assert set(logged) == {"method", "endpoint", "confirmation_reason"}
+
+
+def test_raw_api_schema_adds_optional_confirmation_reason_only():
+    # FR-9.7/FR-9.10: required list unchanged; confirmation_reason is optional.
+    schema = _tool("dolibarr_raw_api").inputSchema
+    assert schema["required"] == ["method", "endpoint"]
+    assert schema["additionalProperties"] is False
+    assert "confirmation_reason" in schema["properties"]

@@ -3245,10 +3245,13 @@ def _all_tools():
         Tool(
             name="dolibarr_raw_api",
             description=(
-                "Low-level escape hatch to call any Dolibarr REST endpoint directly. "
-                "Use this ONLY if there is no dedicated high-level tool available for your use case. "
-                "You must pass a valid Dolibarr API path and parameters yourself; the server does not validate them. "
-                "Incorrect usage can cause errors or side effects (such as creating or deleting unexpected data)."
+                "Documented fallback: low-level escape hatch to call any Dolibarr REST endpoint directly, for "
+                "operations no typed tool covers yet (uncovered modules, extrafields, one-offs). Prefer the typed "
+                "tools first — every call here is journaled server-side (method + endpoint only) and a recurrent "
+                "endpoint becomes the next typed tool. Pass confirmation_reason with a short human-readable "
+                "justification; it is logged with the call. You must pass a valid Dolibarr API path and parameters "
+                "yourself; the server does not validate them. Incorrect usage can cause errors or side effects "
+                "(such as creating or deleting unexpected data). Disabled unless MCP_ENABLE_RAW_API=true."
             ),
             inputSchema={
                 "type": "object",
@@ -3269,6 +3272,11 @@ def _all_tools():
                     "data": {
                         "type": "object",
                         "description": "Request payload for POST/PUT requests",
+                    },
+                    "confirmation_reason": {
+                        "type": "string",
+                        "description": "Short human-readable justification for this raw call (logged server-side, max 500 chars)",
+                        "maxLength": 500,
                     },
                 },
                 "required": ["method", "endpoint"],
@@ -4017,6 +4025,18 @@ async def handle_call_tool(name: str, arguments: dict):
 
             # Raw API Access
             elif name == "dolibarr_raw_api":
+                confirmation_reason = arguments.pop("confirmation_reason", None)
+                # FR-9.9: journal identifiers only — method + endpoint path (+ reason), never params/data payloads.
+                logging.getLogger(__name__).warning(
+                    "raw_api_call %s",
+                    json.dumps(
+                        {
+                            "method": arguments.get("method"),
+                            "endpoint": arguments.get("endpoint"),
+                            "confirmation_reason": str(confirmation_reason)[:500] if confirmation_reason else None,
+                        }
+                    ),
+                )
                 result = await client.dolibarr_raw_api(**arguments)
 
             else:
