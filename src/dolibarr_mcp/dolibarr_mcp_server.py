@@ -89,6 +89,53 @@ def _escape_sqlfilter(value: str) -> str:
 
 
 INVOICE_LIST_MAX_LIMIT = 200
+# Static knowledge served by the ``get_docs`` tool (FR-9.8): wrapped endpoints, pagination limits, quirks.
+_SERVER_DOCS = {
+    "wrapped_endpoints": {
+        "status": "get_status, test_connection, get_docs",
+        "thirdparties": (
+            "get_customers (client/idprof2_empty/sort/fields filters), get_customer_by_id, create_customer, "
+            "update_customer, batch_update_customers, delete_customer, search_customers, search_thirdparties "
+            "(query/siren/siret), get_categories, set_thirdparty_category"
+        ),
+        "products": "get_products, get_product_by_id, create_product, update_product, delete_product, search_products_by_ref, search_products_by_label, resolve_product_ref",
+        "invoices": "get_invoices, get_invoice_by_id, create_invoice, create_invoice_draft, update_invoice, delete_invoice, add_invoice_line, update_invoice_line, delete_invoice_line, search_invoice_lines, get_invoice_payments, pay_invoice",
+        "orders": "get_orders (ref filter), get_order_by_id, create_order, update_order, delete_order",
+        "projects": "get_projects (ref filter), get_project_by_id, create_project, update_project, delete_project, search_projects, create_task, task timespent tools",
+        "contacts": "get_contacts, get_contact_by_id, create_contact, update_contact, delete_contact",
+        "users": "get_users, get_user_by_id, create_user, update_user, delete_user",
+        "documents": "get_documents (filename_contains filter), download_document, upload_document, delete_document",
+        "tickets": "get_tickets, get_ticket_by_ref, search_tickets, create_ticket, add_ticket_message, update_ticket",
+        "categories": "get_categories, set_thirdparty_category",
+        "supplier_invoices": "get_supplier_invoices, create_supplier_invoice, supplier invoice lines/validate/pay, supplier invoice templates",
+        "bank": "get_bank_accounts, get_bank_lines, get_bank_line_links, create_bank_line",
+        "social_contributions": "get_social_contributions, create/update_social_contribution, add_social_contribution_payment (skipped when the instance lacks the endpoint)",
+        "interventions": "get_interventions (ref filter), get_intervention, create_intervention, add_intervention_line",
+        "agenda": "create_agenda_event, get_agenda_event",
+        "dictionaries": "get_dictionary (payment_types, event_types, ...)",
+        "raw_passthrough": "dolibarr_raw_api (disabled unless MCP_ENABLE_RAW_API=true)",
+    },
+    "pagination": {
+        "default_limit": 100,
+        "search_default_limit": 20,
+        "invoice_list_max_limit": INVOICE_LIST_MAX_LIMIT,
+        "batch_update_max_items": 200,
+        "page_parameter_starts_at": 1,
+        "note": "Dolibarr list endpoints number pages from 0; the tools' page parameter starts at 1 and is translated.",
+    },
+    "quirks": [
+        "update_customer returns the FULL updated third party — verify the write without a second call; "
+        "get_customer_by_id is slower than update_customer.",
+        "Send SIREN/SIRET as idprof1/idprof2, never as 'siren'/'siret': the API writes llx_societe.siren/siret "
+        "from the idprof properties only.",
+        "Thirdparty type is 'client': 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect (on create/update, "
+        "'type' maps to customer/supplier flags instead).",
+        "get_customers filters (client, idprof2_empty, sort_by/sort_order, fields) are server-side or local "
+        "projections — prefer them over loading full lists.",
+        "dolibarr_raw_api stays available as a fallback for operations without a typed tool; every call is "
+        "logged (method + endpoint only) and a recurrent endpoint becomes the next typed tool.",
+    ],
+}
 INVOICE_SORT_FIELDS = {"date": "t.datef", "ref": "t.ref", "id": "t.rowid"}
 INVOICE_STATUS_LABELS = {0: "draft", 1: "unpaid", 2: "paid", 3: "cancelled"}
 INVOICE_TYPE_LABELS = {0: "standard", 1: "replacement", 2: "credit_note", 3: "deposit"}
@@ -450,6 +497,38 @@ def _all_tools():
                     },
                 },
                 "required": ["name"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_docs",
+            description=(
+                "Server-served knowledge: Dolibarr version, the table of wrapped endpoints, pagination limits and "
+                "known quirks (e.g. update_customer returns the full updated third party; send SIREN/SIRET as "
+                "idprof1/idprof2, not 'siren'/'siret'). Call this to understand the tool surface instead of "
+                "exploring the raw API. No arguments."
+            ),
+            inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+        ),
+        Tool(
+            name="feedback",
+            description=(
+                "Report a difficulty, a missing tool or an unclear parameter. Journaled server-side as ONE JSON "
+                "line; only 'tool' and 'message' are kept, no other field is logged. Example: {\"tool\": "
+                '"get_customers", "message": "needed a filter for records without SIRET"}. Recurrent raw-API '
+                "usage reported here becomes the next typed tool."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "message": {
+                        "type": "string",
+                        "description": "What was hard, missing or unclear (max 2000 characters)",
+                        "maxLength": 2000,
+                    },
+                    "tool": {"type": "string", "description": "Tool concerned, if any"},
+                },
+                "required": ["message"],
                 "additionalProperties": False,
             },
         ),
@@ -3064,6 +3143,24 @@ async def handle_call_tool(name: str, arguments: dict):
 
             elif name == "get_dictionary":
                 result = await client.get_dictionary(arguments["name"])
+
+            elif name == "get_docs":
+                status = await client.get_status()
+                version = None
+                if isinstance(status, dict):
+                    success = status.get("success")
+                    if isinstance(success, dict):
+                        version = success.get("dolibarr_version")
+                    if version is None:
+                        version = status.get("dolibarr_version")
+                result = {"dolibarr_version": version, "server_version": __version__, **_SERVER_DOCS}
+
+            elif name == "feedback":
+                # Only the two declared fields are journaled; anything else in arguments is ignored.
+                message = str(arguments["message"])[:2000]
+                tool = arguments.get("tool")
+                logging.getLogger(__name__).info("client_feedback %s", json.dumps({"tool": tool, "message": message}))
+                result = {"status": "logged", "note": "One JSON line journaled server-side (tool + message only)."}
 
             # Search Tools
             elif name == "search_products_by_ref":
