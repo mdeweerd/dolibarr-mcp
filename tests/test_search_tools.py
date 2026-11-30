@@ -253,3 +253,36 @@ async def test_search_thirdparties_siren_with_parens_is_neutralized():
 
         sqlfilters = mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"]
         assert sqlfilters == "(t.siren:=:'123_ OR _1=1')"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["ACME, Inc", 'ACME "SARL"'])
+async def test_search_comma_and_double_quote_pass_through_safely(query):
+    # ',' and '"' are legal inside a sqlfilters LIKE value (verified against
+    # Dolibarr 21.0.0's parser); only '(' ')' and "'" need the wildcard mapping.
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.search_customers = AsyncMock(return_value=[])
+
+        await handle_call_tool("search_customers", {"query": query})
+
+        sqlfilters = mock_instance.search_customers.call_args.kwargs["sqlfilters"]
+        for value in re.findall(r"'([^']*)'", sqlfilters):
+            assert "(" not in value and ")" not in value
+        assert query.split()[0] in sqlfilters  # the term itself is preserved
+
+
+@pytest.mark.asyncio
+async def test_search_percent_is_a_like_wildcard_server_side():
+    # '%' is forwarded as-is: it stays a SQL LIKE wildcard server-side, so a
+    # literal '%' cannot be found via search — use get_customers town_contains.
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.search_customers = AsyncMock(return_value=[])
+
+        await handle_call_tool("search_customers", {"query": "100%"})
+
+        sqlfilters = mock_instance.search_customers.call_args.kwargs["sqlfilters"]
+        assert "'%100%%'" in sqlfilters

@@ -618,6 +618,8 @@ class DolibarrClient:
     )
     # Sortable list fields mapped to their llx_societe column.
     CUSTOMER_SORT_FIELDS = {"id": "t.rowid", "name": "t.nom", "client": "t.client"}
+    # Max upstream pages scanned when a local filter (town_contains) is active.
+    LOCAL_FILTER_MAX_PAGES = 50
 
     async def get_customers(
         self,
@@ -628,6 +630,7 @@ class DolibarrClient:
         sort_by: Optional[str] = None,
         sort_order: Optional[str] = None,
         fields: Optional[List[str]] = None,
+        town_contains: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Get list of customers/third parties (``page`` starts at 1).
 
@@ -636,7 +639,11 @@ class DolibarrClient:
         keeps only rows whose SIRET (``t.siret`` — the DB column behind the idprof2
         API property) is NULL or ''. ``sort_by`` is one
         of ``id``/``name``/``client``; ``fields`` projects each row locally onto the
-        ``CUSTOMER_LIST_FIELDS`` allowlist.
+        ``CUSTOMER_LIST_FIELDS`` allowlist. ``town_contains`` filters on the town
+        LOCALLY (case-insensitive substring) — it is the only way to find literal
+        special characters ('(', '%', quotes) that SQL LIKE cannot match — and
+        paginates internally until ``limit`` matches are found (``page`` ignored,
+        at most ``LOCAL_FILTER_MAX_PAGES`` upstream pages scanned).
         """
         if fields:
             unknown = [f for f in fields if f not in self.CUSTOMER_LIST_FIELDS]
@@ -644,7 +651,6 @@ class DolibarrClient:
                 raise ValueError(f"Unknown fields: {unknown} (allowlist: {list(self.CUSTOMER_LIST_FIELDS)})")
 
         params: Dict[str, Any] = {"limit": limit}
-        self._apply_page(params, page)
         filters = []
         if client is not None:
             filters.append(f"(t.client:=:{int(client)})")
@@ -658,11 +664,46 @@ class DolibarrClient:
             params["sortfield"] = self.CUSTOMER_SORT_FIELDS[sort_by]
             params["sortorder"] = "DESC" if sort_order == "desc" else "ASC"
 
-        result = await self.request("GET", "thirdparties", params=params)
-        rows: List[Dict[str, Any]] = result if isinstance(result, list) else []
+        if town_contains is None:
+            self._apply_page(params, page)
+            result = await self.request("GET", "thirdparties", params=params)
+            rows: List[Dict[str, Any]] = result if isinstance(result, list) else []
+        else:
+            rows = await self._get_customers_town_contains(params, limit, town_contains)
         if fields:
             rows = [{key: row[key] for key in fields if key in row} for row in rows]
         return rows
+
+    async def _get_customers_town_contains(
+        self, base_params: Dict[str, Any], limit: int, town_contains: str
+    ) -> List[Dict[str, Any]]:
+        """Collect rows whose town contains ``town_contains`` (local, case-insensitive).
+
+        Dolibarr's sqlfilters LIKE cannot match literal '(' or '%' (and rejects a
+        parenthesis in a value with HTTP 400), so this filter runs locally while the
+        upstream list is paginated automatically (0-based pages, 404 = no more rows).
+        """
+        needle = town_contains.lower()
+        per_page = max(int(limit), 100)
+        matches: List[Dict[str, Any]] = []
+        for page_idx in range(self.LOCAL_FILTER_MAX_PAGES):
+            if len(matches) >= limit:
+                break
+            params = dict(base_params)
+            params["limit"] = per_page
+            params["page"] = page_idx
+            try:
+                batch = await self.request("GET", "thirdparties", params=params)
+            except DolibarrAPIError as exc:
+                if exc.status_code == 404:
+                    break  # Dolibarr answers 404 when a (filtered) list is empty
+                raise
+            if not isinstance(batch, list) or not batch:
+                break
+            matches.extend(row for row in batch if needle in str(row.get("town", "")).lower())
+            if len(batch) < per_page:
+                break  # last upstream page
+        return matches[:limit]
 
     async def get_customer_by_id(self, customer_id: int) -> Dict[str, Any]:
         """Get specific customer by ID."""

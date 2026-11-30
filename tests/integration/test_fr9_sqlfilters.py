@@ -124,3 +124,31 @@ async def test_search_thirdparties_by_siren_accepted():
             assert payload.get("code") == 404, f"unexpected error: {payload}"
         else:
             assert isinstance(_tool_payload(result), list)
+
+
+@pytest.mark.asyncio
+async def test_get_customers_town_contains_finds_literal_paren_and_percent():
+    """The concrete case: find towns containing a literal '(' or '%'.
+
+    SQL LIKE cannot match those literally (and '(' in a value makes sqlfilters
+    400), so get_customers filters the town LOCALLY. Creates a third party with
+    a special-character town, finds it via town_contains, and cleans up.
+    """
+    import uuid
+
+    _config()
+    tag = uuid.uuid4().hex[:8]
+    async with mcp_session() as (session, _):
+        soc_id = int(
+            _tool_payload(
+                await session.call_tool("create_customer", {"name": f"FR9TOWN-{tag}", "town": f"Ville (Test) 100% {tag}"})
+            )
+        )
+        try:
+            found = _tool_payload(await session.call_tool("get_customers", {"town_contains": "(", "limit": 100}))
+            assert any(int(tp["id"]) == soc_id for tp in found), f"town with '(' not found: {found}"
+
+            found = _tool_payload(await session.call_tool("get_customers", {"town_contains": "%", "limit": 100}))
+            assert any(int(tp["id"]) == soc_id for tp in found), f"town with '%' not found: {found}"
+        finally:
+            await session.call_tool("delete_customer", {"customer_id": soc_id})

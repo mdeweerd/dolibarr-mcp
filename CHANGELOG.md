@@ -94,6 +94,14 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   `t.siren`/`t.siret` (real `llx_societe` columns on 21.0.0 and 24.0.4; `idprof1`/`idprof2` are API
   property names only and returned 503 "Unknown column").
 
+- `get_customers` accepts `town_contains` (FR-9.1): a LOCAL case-insensitive substring filter on the
+  town, with internal auto-pagination (max 50 upstream pages, `page` ignored). This is the answer to
+  "find all towns containing '('": SQL LIKE cannot match a literal '(' (400 in sqlfilters) or '%'
+  (wildcard), while `,` and `"` pass through safely — verified against Dolibarr 21.0.0's parser. A
+  literal '(', '%', quote or comma in a town is found exactly. `get_docs` now also documents the
+  pagination contract: `limit` + 1-based `page` (offset = (page-1)\*limit), no has_more flag — page until
+  a page returns fewer rows than `limit` or a 404.
+
 - `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
   which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
   customer/supplier flags (`client`/`fournisseur`), a different semantic.
