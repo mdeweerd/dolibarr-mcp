@@ -933,6 +933,65 @@ def _all_tools():
                 "additionalProperties": False,
             },
         ),
+        Tool(
+            name="get_categories",
+            description=(
+                "List category tags (Dolibarr 'categories'), e.g. to find the id of a status tag such as "
+                "'closed in Sirene' before applying it with set_thirdparty_category. Parameters: type selects the "
+                "object family (default 'thirdparty'); query optionally filters labels locally "
+                '(case-insensitive substring). Example: {"type": "thirdparty", "query": "Sirene"}.'
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "description": "Object family the tags apply to (default: thirdparty)",
+                        "default": "thirdparty",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional label filter (case-insensitive substring, applied locally)",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of categories to return (default: 100)",
+                        "default": 100,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="set_thirdparty_category",
+            description=(
+                "Apply or remove a category tag on a customer/third party — stores status information (e.g. "
+                "'closed in Sirene') on the record itself instead of in local files. Example: "
+                '{"customer_id": 42, "category_id": 7, "action": "add"}. action=\'add\' links the tag, '
+                "'remove' unlinks it (default: add). Use get_categories to resolve a tag label to its category_id."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "customer_id": {
+                        "type": "integer",
+                        "description": "Customer/third party ID to tag",
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Category (tag) ID — see get_categories",
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "remove"],
+                        "description": "'add' links the tag, 'remove' unlinks it (default: add)",
+                        "default": "add",
+                    },
+                },
+                "required": ["customer_id", "category_id"],
+                "additionalProperties": False,
+            },
+        ),
         # Product Management CRUD
         Tool(
             name="get_products",
@@ -3305,6 +3364,22 @@ async def handle_call_tool(name: str, arguments: dict):
 
             elif name == "delete_customer":
                 result = await client.delete_customer(arguments["customer_id"])
+
+            elif name == "get_categories":
+                categories = await client.get_categories(
+                    type=arguments.get("type", "thirdparty"), limit=arguments.get("limit", 100)
+                )
+                label_query = arguments.get("query")
+                if label_query:
+                    needle = str(label_query).lower()
+                    categories = [c for c in categories if needle in str(c.get("label", "")).lower()]
+                result = categories
+
+            elif name == "set_thirdparty_category":
+                action = arguments.get("action", "add")
+                if action not in ("add", "remove"):
+                    raise ValueError(f"Invalid action: {action!r} (expected add or remove)")
+                result = await client.set_thirdparty_category(arguments["customer_id"], arguments["category_id"], action=action)
 
             # Product Management
             elif name == "get_products":

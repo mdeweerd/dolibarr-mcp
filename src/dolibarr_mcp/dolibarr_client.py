@@ -769,6 +769,21 @@ class DolibarrClient:
                 )
         return results
 
+    async def get_categories(self, type: str = "thirdparty", limit: int = 100) -> List[Dict[str, Any]]:
+        """List categories/tags, optionally restricted to one object ``type`` (e.g. 'thirdparty')."""
+        params: Dict[str, Any] = {"limit": limit, "type": type}
+        return await self._get_list("categories", params)
+
+    async def set_thirdparty_category(self, customer_id: int, category_id: int, action: str = "add") -> Dict[str, Any]:
+        """Link (``action='add'``) or unlink (``action='remove'``) a category tag on a third party.
+
+        Uses ``POST|DELETE /categories/{category_id}/objects/thirdparty/{customer_id}``.
+        """
+        if action not in ("add", "remove"):
+            raise ValueError(f"Invalid action: {action!r} (expected add or remove)")
+        method = "POST" if action == "add" else "DELETE"
+        return await self.request(method, f"categories/{int(category_id)}/objects/thirdparty/{int(customer_id)}")
+
     # ============================================================================
     # PRODUCT MANAGEMENT
     # ============================================================================
