@@ -51,6 +51,12 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   verification without a second call. CRM data errors (wrong zip/town, misspelled name) can now be fixed
   without the raw API.
 
+- `batch_update_customers(items)` updates several third parties in one call (FR-9.5): each item is
+  `{customer_id, ...allowlisted fields}` (same allowlist as `update_customer`), all items are validated
+  before any HTTP call, and the result is one entry per record — `{customer_id, ok, result|error}` —
+  where `result` is the full updated third party (verification without a second call). A failing item
+  does not stop the batch. Registered as a write tool (`batch_` prefix), hidden in `MCP_READ_ONLY`.
+
 - `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
   which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
   customer/supplier flags (`client`/`fournisseur`), a different semantic.

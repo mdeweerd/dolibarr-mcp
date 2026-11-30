@@ -716,6 +716,58 @@ class DolibarrClient:
         """Delete a customer."""
         return await self.request("DELETE", f"thirdparties/{customer_id}")
 
+    # Fields accepted per item of ``batch_update_customers`` (same allowlist as update_customer).
+    BATCH_UPDATE_FIELDS = (
+        "name",
+        "email",
+        "phone",
+        "address",
+        "zip",
+        "town",
+        "status",
+        "client",
+        "idprof1",
+        "idprof2",
+        "idprof3",
+        "idprof4",
+        "idprof5",
+        "idprof6",
+    )
+
+    async def batch_update_customers(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Update several customers in one call; returns one result entry per item.
+
+        Each item must contain ``customer_id`` plus any of the ``BATCH_UPDATE_FIELDS``
+        allowlist; ALL items are validated before any HTTP call, so a bad item aborts
+        the batch without side effects. A failing item does not stop the batch: its
+        entry carries ``ok=False`` with the error, successful entries carry the full
+        updated third party under ``result`` (verification without a second call).
+        """
+        allowed = ("customer_id", *self.BATCH_UPDATE_FIELDS)
+        for item in items:
+            if not isinstance(item, dict) or item.get("customer_id") is None:
+                raise ValueError("Each batch item must be an object with a 'customer_id'")
+            unknown = [key for key in item if key not in allowed]
+            if unknown:
+                raise ValueError(f"Unknown fields in batch item: {unknown} (allowlist: {list(allowed)})")
+
+        results: List[Dict[str, Any]] = []
+        for item in items:
+            customer_id = int(item["customer_id"])
+            payload = {key: value for key, value in item.items() if key != "customer_id"}
+            try:
+                updated = await self.update_customer(customer_id, **payload)
+                results.append({"customer_id": customer_id, "ok": True, "result": updated})
+            except DolibarrAPIError as exc:
+                results.append(
+                    {
+                        "customer_id": customer_id,
+                        "ok": False,
+                        "error": {"message": exc.message, "status_code": exc.status_code},
+                    }
+                )
+        return results
+
     # ============================================================================
     # PRODUCT MANAGEMENT
     # ============================================================================

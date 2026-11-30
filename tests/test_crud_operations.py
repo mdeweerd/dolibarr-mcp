@@ -17,7 +17,10 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from dolibarr_mcp import Config, DolibarrClient  # noqa: E402
-from dolibarr_mcp.dolibarr_client import DolibarrValidationError  # noqa: E402
+from dolibarr_mcp.dolibarr_client import (  # noqa: E402
+    DolibarrAPIError,
+    DolibarrValidationError,
+)
 
 
 class TestCRUDOperations:
@@ -231,6 +234,60 @@ class TestCRUDOperations:
         assert call.args[0] == "PUT"
         assert call.args[1] == "thirdparties/1"
         assert call.kwargs["data"] == {"client": 2}
+
+    @pytest.mark.asyncio
+    async def test_batch_update_customers_returns_result_per_item(self, client):
+        """Each item gets its own entry; success carries the full updated third party."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                {"id": 12, "idprof1": "123456789", "idprof2": "12345678900012"},
+                {"id": 13, "client": 1},
+            ]
+            results = await client.batch_update_customers(
+                [
+                    {"customer_id": 12, "idprof1": "123456789", "idprof2": "12345678900012"},
+                    {"customer_id": 13, "client": 1},
+                ]
+            )
+        assert [r["customer_id"] for r in results] == [12, 13]
+        assert all(r["ok"] for r in results)
+        assert results[0]["result"]["idprof1"] == "123456789"
+        # one PUT per item, with only the sent fields in the payload
+        assert mock_request.call_count == 2
+        payloads = [c.kwargs["data"] for c in mock_request.call_args_list]
+        assert payloads[0] == {"idprof1": "123456789", "idprof2": "12345678900012"}
+        assert payloads[1] == {"client": 1}
+
+    @pytest.mark.asyncio
+    async def test_batch_update_customers_continues_after_item_error(self, client):
+        """A failing item yields ok=False with the error and does not stop the batch."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                {"id": 1, "name": "A"},
+                DolibarrAPIError("Not found", status_code=404),
+                {"id": 3, "name": "C"},
+            ]
+            results = await client.batch_update_customers(
+                [{"customer_id": 1, "name": "A"}, {"customer_id": 2, "name": "B"}, {"customer_id": 3, "name": "C"}]
+            )
+        assert [r["ok"] for r in results] == [True, False, True]
+        assert results[1]["error"]["status_code"] == 404
+        assert results[2]["result"]["name"] == "C"
+
+    @pytest.mark.asyncio
+    async def test_batch_update_customers_rejects_unknown_field_before_http(self, client):
+        """Allowlist enforced on ALL items before any HTTP call (no partial batch)."""
+        with patch.object(client, "request") as mock_request:
+            with pytest.raises(ValueError, match="Unknown fields"):
+                await client.batch_update_customers([{"customer_id": 1, "name": "A"}, {"customer_id": 2, "admin": 1}])
+            mock_request.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_batch_update_customers_requires_customer_id(self, client):
+        with patch.object(client, "request") as mock_request:
+            with pytest.raises(ValueError, match="customer_id"):
+                await client.batch_update_customers([{"name": "no id"}])
+            mock_request.assert_not_called()
 
     # Product CRUD Tests
 

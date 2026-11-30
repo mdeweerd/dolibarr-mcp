@@ -19,6 +19,7 @@ def test_write_tool_detection():
     for name in [
         "create_invoice",
         "update_customer",
+        "batch_update_customers",
         "delete_user",
         "add_invoice_line",
         "set_invoice_project",
@@ -42,6 +43,16 @@ def test_read_only_hides_all_write_tools():
     names = {t.name for t in srv._all_tools() if srv.is_tool_allowed(t.name, cfg)}
     assert names and all(not srv.is_write_tool(n) for n in names)
     assert "get_invoices" in names
+    assert "batch_update_customers" not in names
+
+
+def test_batch_update_customers_schema_allowlist():
+    # FR-9.5: each batch item is an explicit allowlist; no generic update path.
+    tool = next(t for t in srv._all_tools() if t.name == "batch_update_customers")
+    items_schema = tool.inputSchema["properties"]["items"]["items"]
+    assert items_schema["additionalProperties"] is False
+    assert items_schema["required"] == ["customer_id"]
+    assert "customer_id" in items_schema["properties"]
 
 
 @pytest.mark.asyncio
