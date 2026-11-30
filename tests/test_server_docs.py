@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from dolibarr_mcp import dolibarr_mcp_server as srv
+from dolibarr_mcp.config import Config
 from dolibarr_mcp.dolibarr_mcp_server import handle_call_tool
 
 
@@ -128,3 +129,55 @@ def test_raw_api_schema_adds_optional_confirmation_reason_only():
     assert schema["required"] == ["method", "endpoint"]
     assert schema["additionalProperties"] is False
     assert "confirmation_reason" in schema["properties"]
+
+
+class _AnyClient:
+    """Dummy client: any method is an AsyncMock returning {} (enough to prove dispatch)."""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def __getattr__(self, name):
+        mock = AsyncMock(return_value={})
+        setattr(self, name, mock)
+        return mock
+
+
+def _cfg(**kw):
+    base = {"dolibarr_url": "https://erp.example.com", "dolibarr_api_key": "k"}
+    base.update(kw)
+    return Config(**base)
+
+
+def test_every_registered_tool_is_exposed_by_default():
+    # Client report: "get_docs is not exposed". Guard: with the default config,
+    # every registered tool must be listed — except the raw API, disabled on purpose.
+    registered = {t.name for t in srv._all_tools()}
+    allowed = {t.name for t in srv._all_tools() if srv.is_tool_allowed(t.name, _cfg())}
+    assert len(registered) > 90
+    assert registered - allowed == {srv.RAW_API_TOOL}
+    # the FR-9 tools reported missing by the client must be in the default listing
+    for name in ("get_docs", "feedback", "batch_update_customers", "get_categories", "set_thirdparty_category"):
+        assert name in allowed, name
+
+
+def test_raw_api_exposed_only_when_enabled():
+    names = {t.name for t in srv._all_tools() if srv.is_tool_allowed(t.name, _cfg(mcp_enable_raw_api=True))}
+    assert srv.RAW_API_TOOL in names
+
+
+@pytest.mark.asyncio
+async def test_every_registered_tool_has_a_dispatch_branch(monkeypatch):
+    # A listed tool without a dispatch branch would answer {"error": "Unknown tool: ..."}.
+    monkeypatch.setenv("DOLIBARR_URL", "https://erp.example.com")
+    monkeypatch.setenv("DOLIBARR_API_KEY", "k")
+    monkeypatch.setenv("MCP_ENABLE_RAW_API", "true")  # include the raw API in the sweep
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        MockClient.return_value = _AnyClient()
+        for tool in srv._all_tools():
+            result = await handle_call_tool(tool.name, {})
+            text = result.content[0].text if hasattr(result, "content") else result[0].text
+            assert "Unknown tool" not in text, f"{tool.name} is listed but has no dispatch branch"
