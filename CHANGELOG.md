@@ -115,6 +115,11 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   pagination contract: `limit` + 1-based `page` (offset = (page-1)\*limit), no has_more flag — page until
   a page returns fewer rows than `limit` or a 404.
 
+- Test guard against the client report "get_docs is not exposed": every tool registered in `_all_tools()`
+  must be listed by `tools/list` under the default config (only `dolibarr_raw_api` is intentionally
+  hidden unless `MCP_ENABLE_RAW_API=true`), the FR-9 tools must be in that listing, and every registered
+  tool must have a dispatch branch in `handle_call_tool` (no "Unknown tool" answer).
+
 - `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
   which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
   customer/supplier flags (`client`/`fournisseur`), a different semantic.
