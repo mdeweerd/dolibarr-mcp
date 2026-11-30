@@ -367,7 +367,7 @@ def _document_contents(downloaded: dict, modulepart: str, original_file: str, in
 
 
 RAW_API_TOOL = "dolibarr_raw_api"
-_WRITE_PREFIXES = ("create_", "update_", "delete_", "add_", "set_", "validate_", "pay_", "upload_")
+_WRITE_PREFIXES = ("create_", "update_", "delete_", "add_", "set_", "validate_", "pay_", "upload_", "batch_")
 
 
 def is_write_tool(name: str) -> bool:
@@ -848,6 +848,64 @@ def _all_tools():
                     },
                 },
                 "required": ["customer_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="batch_update_customers",
+            description=(
+                "Update several customers in ONE call; returns one result entry per record. "
+                'Input: items = list of {customer_id, ...fields to update}. Example: {"items": '
+                '[{"customer_id": 12, "idprof1": "123456789", "idprof2": "12345678900012"}, '
+                '{"customer_id": 13, "client": 1}]}. Allowed fields per item (same allowlist as '
+                "update_customer): name, email, phone, address, zip, town, status, client (0=Other, "
+                "1=Customer, 2=Prospect, 3=Customer+Prospect), idprof1 (SIREN), idprof2 (SIRET), idprof3-6. "
+                "Unknown fields are rejected before any call is made. Each result entry is "
+                "{customer_id, ok, result|error}; on success 'result' is the FULL updated third party, so "
+                "verification needs no extra call. A failing item does not stop the batch."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "maxItems": 200,
+                        "description": "Updates to apply (max 200 items), one entry per customer",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "customer_id": {
+                                    "type": "integer",
+                                    "description": "Customer ID to update (required per item)",
+                                },
+                                "name": {"type": "string", "description": "Customer name"},
+                                "email": {"type": "string", "description": "Email address"},
+                                "phone": {"type": "string", "description": "Phone number"},
+                                "address": {"type": "string", "description": "Customer address"},
+                                "town": {"type": "string", "description": "City/Town"},
+                                "zip": {"type": "string", "description": "Postal code"},
+                                "status": {
+                                    "type": "integer",
+                                    "description": "Status (1=Active, 0=Inactive)",
+                                },
+                                "idprof1": {"type": "string", "description": "SIREN (sent as idprof1, not 'siren')"},
+                                "idprof2": {"type": "string", "description": "SIRET (sent as idprof2, not 'siret')"},
+                                "idprof3": {"type": "string", "description": "APE/NAF code"},
+                                "idprof4": {"type": "string", "description": "Professional ID 4"},
+                                "idprof5": {"type": "string", "description": "Professional ID 5"},
+                                "idprof6": {"type": "string", "description": "Professional ID 6"},
+                                "client": {
+                                    "type": "integer",
+                                    "enum": [0, 1, 2, 3],
+                                    "description": "Thirdparty type: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect",
+                                },
+                            },
+                            "required": ["customer_id"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["items"],
                 "additionalProperties": False,
             },
         ),
@@ -3220,6 +3278,9 @@ async def handle_call_tool(name: str, arguments: dict):
             elif name == "update_customer":
                 customer_id = arguments.pop("customer_id")
                 result = await client.update_customer(customer_id, **arguments)
+
+            elif name == "batch_update_customers":
+                result = await client.batch_update_customers(arguments["items"])
 
             elif name == "delete_customer":
                 result = await client.delete_customer(arguments["customer_id"])
