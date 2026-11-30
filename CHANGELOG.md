@@ -81,6 +81,11 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   information (e.g. "closed in Sirene") now lives on the record itself instead of in local files.
   `set_thirdparty_category` is a write tool, hidden in `MCP_READ_ONLY`.
 
+- Server-served knowledge (FR-9.8): `get_docs` returns the Dolibarr version, the table of wrapped
+  endpoints, pagination limits and known quirks (update_customer returns the full third party;
+  SIREN/SIRET go as idprof1/idprof2); `feedback(message, tool?)` journals one JSON line per client
+  difficulty — only the two declared fields are logged, message truncated at 2000 chars.
+
 - `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
   which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
   customer/supplier flags (`client`/`fournisseur`), a different semantic.
