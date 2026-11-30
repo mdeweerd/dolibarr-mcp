@@ -1,0 +1,108 @@
+r"""Integration tests for FR-9 sqlfilters hardening.
+
+Client feedback: "sqlfilters refuse les parenthèses". Reading Dolibarr's parser
+(``forgeSQLFromUniversalSearchCriteria`` in ``htdocs/core/lib/functions.lib.php``,
+identical on 21.0.0 and 24.0.4): grouping parentheses and AND/OR are fine, but a
+parenthesis INSIDE a criterion value is rejected (regex ``[^\(\)]+`` on the value)
+with HTTP 400 "Bad syntax of the search string". ``_escape_sqlfilter`` now maps
+apostrophes AND parentheses to the LIKE wildcard ``_``.
+
+Acceptance criteria (run against a real instance):
+- a search query containing parentheses does not error (no 400);
+- ``get_customers`` with combined filters (client + idprof2_empty + sort + fields,
+  i.e. nested parentheses and OR in one sqlfilters) is accepted and the field
+  projection is applied;
+- ``search_thirdparties`` by siren/siret is accepted (exact match on idprof1/idprof2).
+
+Marked ``integration``: needs ``DOLIBARR_URL`` and ``DOLIBARR_API_KEY``.
+"""
+
+import json
+import os
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncGenerator, Tuple
+
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.types import TextContent
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+
+from dolibarr_mcp import Config  # noqa: E402
+
+pytestmark = pytest.mark.integration
+
+
+def _config() -> Config:
+    try:
+        config = Config.from_env()
+        config.validate_config()
+    except ValueError:
+        pytest.skip("No valid Dolibarr configuration available")
+    return config
+
+
+@asynccontextmanager
+async def mcp_session() -> AsyncGenerator[Tuple[ClientSession, Any], None]:
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "dolibarr_mcp.dolibarr_mcp_server"],
+        env={key: value for key, value in os.environ.items() if value is not None},
+    )
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            yield session, None
+
+
+def _tool_payload(result) -> Any:
+    assert not result.isError, f"tool call failed: {result.content}"
+    content = result.content[0]
+    assert isinstance(content, TextContent)
+    return json.loads(content.text)
+
+
+@pytest.mark.asyncio
+async def test_search_query_with_parentheses_does_not_400():
+    """A query containing parentheses must not make Dolibarr reject the sqlfilters."""
+    _config()
+    async with mcp_session() as (session, _):
+        result = await session.call_tool("search_thirdparties", {"query": "ACME (SARL)"})
+        payload = _tool_payload(result)  # raises if isError (e.g. HTTP 400 from Dolibarr)
+        assert isinstance(payload, list)
+
+
+@pytest.mark.asyncio
+async def test_get_customers_combined_filters_accepted():
+    """client + idprof2_empty + sort_by + fields: nested parens + OR in one sqlfilters."""
+    _config()
+    async with mcp_session() as (session, _):
+        result = await session.call_tool(
+            "get_customers",
+            {
+                "client": 0,
+                "idprof2_empty": True,
+                "sort_by": "id",
+                "sort_order": "asc",
+                "fields": ["id", "name", "idprof2"],
+                "limit": 10,
+            },
+        )
+        rows = _tool_payload(result)
+        assert isinstance(rows, list)
+        for row in rows:
+            assert set(row) <= {"id", "name", "idprof2"}
+            assert not row.get("idprof2")  # empty or missing SIRET
+
+
+@pytest.mark.asyncio
+async def test_search_thirdparties_by_siren_accepted():
+    """Exact SIREN lookup on idprof1 must be accepted (empty result is fine)."""
+    _config()
+    async with mcp_session() as (session, _):
+        result = await session.call_tool("search_thirdparties", {"siren": "000000000"})
+        payload = _tool_payload(result)
+        assert isinstance(payload, list)

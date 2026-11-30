@@ -71,6 +71,10 @@ def _error_result(payload: dict) -> CallToolResult:
 
 
 _APOSTROPHES = ("'", "\u2019", "\u2018")
+# Dolibarr's sqlfilters parser (forgeSQLFromUniversalSearchCriteria) matches each
+# criterion with \((field:op:[^\(\)]+)\): a parenthesis INSIDE a value makes the
+# whole filter fail with HTTP 400 "Bad syntax of the search string".
+_PARENS = ("(", ")")
 
 
 def _escape_sqlfilter(value: str) -> str:
@@ -81,10 +85,15 @@ def _escape_sqlfilter(value: str) -> str:
     (checked on Dolibarr 21), so a search for "O'BRIEN" returned 404.
     Apostrophes (straight or typographic) are replaced by the LIKE single-
     character wildcard ``_``, which matches the stored apostrophe and also
-    keeps the value from closing the quoted string.
+    keeps the value from closing the quoted string. Parentheses get the same
+    treatment: the parser forbids them inside criterion values, so a query
+    like "ACME (SARL)" would otherwise make Dolibarr reject the whole
+    sqlfilters with a 400.
     """
     for apostrophe in _APOSTROPHES:
         value = value.replace(apostrophe, "_")
+    for paren in _PARENS:
+        value = value.replace(paren, "_")
     return value
 
 
@@ -134,6 +143,11 @@ _SERVER_DOCS = {
         "projections — prefer them over loading full lists.",
         "dolibarr_raw_api stays available as a fallback for operations without a typed tool; every call is "
         "logged (method + endpoint only) and a recurrent endpoint becomes the next typed tool.",
+        "Search values are sanitized before going into sqlfilters: apostrophes AND parentheses become the "
+        "LIKE wildcard _ — Dolibarr's parser rejects a parenthesis inside a criterion value with HTTP 400, "
+        'so a query like "ACME (SARL)" must never reach it raw.',
+        "To review all third parties page by page, use get_customers with sort_by='id', sort_order='asc', "
+        "limit/page and a fields projection — no raw API pagination needed.",
     ],
 }
 INVOICE_SORT_FIELDS = {"date": "t.datef", "ref": "t.ref", "id": "t.rowid"}

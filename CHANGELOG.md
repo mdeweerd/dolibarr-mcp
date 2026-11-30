@@ -79,6 +79,13 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   without a typed tool; a recurrent raw endpoint becomes the next typed tool. Required arguments
   unchanged.
 
+- sqlfilters hardening (client feedback "sqlfilters refuse les parenthèses"): `_escape_sqlfilter` now
+  also maps parentheses to the LIKE wildcard `_`. Dolibarr's parser (identical on 21.0.0 and 24.0.4)
+  accepts grouping parentheses and AND/OR, but forbids a parenthesis inside a criterion value — a search
+  like "ACME (SARL)" made the whole filter fail with HTTP 400, pushing clients to raw-API pagination.
+  Typed pagination via `get_customers` (`sort_by`/`sort_order`/`fields`/`limit`/`page`) covers the review
+  workflow.
+
 - `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
   which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
   customer/supplier flags (`client`/`fournisseur`), a different semantic.

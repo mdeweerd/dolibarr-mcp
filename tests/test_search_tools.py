@@ -1,3 +1,4 @@
+import re
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -220,3 +221,35 @@ async def test_set_thirdparty_category_rejects_bad_action():
 
         assert result.isError is True
         mock_instance.set_thirdparty_category.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["ACME (SARL)", "ACME (SARL", "ACME) SARL"])
+async def test_search_customers_parens_become_like_wildcard(query):
+    # Dolibarr's sqlfilters parser forbids parentheses inside criterion values:
+    # a raw '(' would make the whole filter fail with 400 "Bad syntax".
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.search_customers = AsyncMock(return_value=[])
+
+        await handle_call_tool("search_customers", {"query": query})
+
+        sqlfilters = mock_instance.search_customers.call_args.kwargs["sqlfilters"]
+        assert "_" in sqlfilters
+        # no parenthesis may remain inside a quoted value
+        for value in re.findall(r"'([^']*)'", sqlfilters):
+            assert "(" not in value and ")" not in value
+
+
+@pytest.mark.asyncio
+async def test_search_thirdparties_siren_with_parens_is_neutralized():
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.search_thirdparties = AsyncMock(return_value=[])
+
+        await handle_call_tool("search_thirdparties", {"siren": "123) OR (1=1"})
+
+        sqlfilters = mock_instance.search_thirdparties.call_args.kwargs["sqlfilters"]
+        assert sqlfilters == "(t.idprof1:=:'123_ OR _1=1')"
