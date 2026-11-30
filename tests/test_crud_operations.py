@@ -128,13 +128,13 @@ class TestCRUDOperations:
 
     @pytest.mark.asyncio
     async def test_get_customers_idprof2_empty_filter(self, client):
-        """idprof2_empty=True keeps rows whose SIRET (t.idprof2) is NULL or ''."""
+        """idprof2_empty=True keeps rows whose SIRET (t.siret) is NULL or ''."""
         with patch.object(client, "request") as mock_request:
             mock_request.return_value = []
             await client.get_customers(idprof2_empty=True)
         sqlfilters = mock_request.call_args.kwargs["params"]["sqlfilters"]
-        assert "(t.idprof2:is:null)" in sqlfilters
-        assert "(t.idprof2:='')" in sqlfilters
+        assert "(t.siret:is:null)" in sqlfilters
+        assert "(t.siret:=:'')" in sqlfilters
 
     @pytest.mark.asyncio
     async def test_get_customers_combines_client_and_idprof2_empty(self, client):
@@ -143,7 +143,7 @@ class TestCRUDOperations:
             mock_request.return_value = []
             await client.get_customers(client=0, idprof2_empty=True)
         sqlfilters = mock_request.call_args.kwargs["params"]["sqlfilters"]
-        assert sqlfilters == "(t.client:=:0) AND ((t.idprof2:is:null) OR (t.idprof2:=''))"
+        assert sqlfilters == "(t.client:=:0) AND ((t.siret:is:null) OR (t.siret:=:''))"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
