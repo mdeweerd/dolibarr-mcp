@@ -73,6 +73,12 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   SIREN/SIRET go as idprof1/idprof2); `feedback(message, tool?)` journals one JSON line per client
   difficulty — only the two declared fields are logged, message truncated at 2000 chars.
 
+- `dolibarr_raw_api` (FR-9.9/9.10): every call is journaled server-side with method + endpoint path only
+  — `params`/`data` payloads are never logged — plus an optional `confirmation_reason` (max 500 chars)
+  that is logged with the call. The description now documents the raw API as the fallback for operations
+  without a typed tool; a recurrent raw endpoint becomes the next typed tool. Required arguments
+  unchanged.
+
 - `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
   which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
   customer/supplier flags (`client`/`fournisseur`), a different semantic.
