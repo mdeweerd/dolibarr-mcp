@@ -8,10 +8,30 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ### Added
 
+- Pre-commit configuration (`.pre-commit-config.yaml`): mdformat, pre-commit-hooks, yamllint, codespell,
+  pyupgrade, bandit, autoflake, black, isort, flake8, pylint and mypy, every hook pinned by commit SHA.
+  Enable locally with `pre-commit install`. Contributed by mdeweerd (#15 to #28).
+- GitHub Actions `pre-commit` workflow (`.github/workflows/pre-commit.yml`): runs all hooks on every pull
+  request and on `main`, plus a `test` job running the test suite.
 - GitHub Actions integration workflow (`.github/workflows/integration.yml`): runs `pytest -m integration`
   against a real Dolibarr instance (MariaDB service + demo dump + PHP built-in server). The Dolibarr
   tarball and demo dump are cached with `actions/cache` keyed on `DOLIBARR_TEST_REF`, so no Docker image
   is built and nothing is re-downloaded per pipeline. Setup scripts in `.github/scripts/`.
+- Integration tests for the MCP server itself (`tests/integration/test_mcp_server.py`): initialize over
+  STDIO, version reported, `get_status` through the server.
+- Dependabot configuration for pre-commit hooks and GitHub Actions (weekly).
+
+### Changed
+
+- Code formatted with black (line length 130) and isort; Markdown formatted with mdformat (wrap 105).
+- Pylint settings live in `pyproject.toml` (`[tool.pylint.messages_control]`) instead of per-file
+  pragmas.
+- Unused imports removed, type annotations completed so that mypy passes.
+
+### Fixed
+
+- `get_status` connection fallbacks used bare `except:` clauses, which also swallowed interruptions
+  (Ctrl-C, task cancellation); they now catch `Exception` only, and the final error keeps its cause.
 
 ## [1.4.0] - 2026-11-25
 
