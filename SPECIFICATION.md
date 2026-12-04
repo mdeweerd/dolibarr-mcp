@@ -1,0 +1,259 @@
+# Dolibarr MCP Server — Specification
+
+## Purpose and context
+
+`dolibarr-mcp` is a Model Context Protocol (MCP) server that exposes a Dolibarr ERP/CRM instance to
+MCP-aware AI clients (Claude Desktop, Open WebUI, LM Studio, MCPO). It wraps the Dolibarr REST API behind
+a curated set of typed tools so an agent can manage customers, products, invoices, orders, contacts,
+projects, users, documents and tickets without loading raw API payloads into its context window.
+
+This project is self-contained: its architecture and documentation layout are defined in this repository
+itself (see `docs/`).
+
+### Hard constraints
+
+- Target platform: Dolibarr REST API (developed against v21.x, tested against instances exposing
+  `/api/index.php`).
+- Runtime: Python >= 3.10. Async/await throughout (`aiohttp` for HTTP, `mcp` SDK for the protocol).
+- Deployment models: STDIO (default, for Claude Desktop), Streamable HTTP (for Open WebUI and remote
+  clients), and Docker Compose for the HTTP listener.
+- No modification of the Dolibarr server itself; the MCP server is a pure API client.
+- Security floor: the HTTP listener must refuse to bind a non-loopback interface without authentication;
+  by default this is OAuth2 via the SmartAuth module (`MCP_AUTH_MODE=oauth`), with the legacy static
+  bearer token (`MCP_HTTP_TOKEN`, `MCP_AUTH_MODE=token`) as fallback.
+
+## Roles
+
+| Role                | What they may do                                                                  |
+| ------------------- | --------------------------------------------------------------------------------- |
+| MCP host / AI agent | Call any exposed tool; subject to `MCP_READ_ONLY` and `MCP_ENABLE_RAW_API` policy |
+| Dolibarr admin      | Configure the instance, issue API keys, grant least-privilege rights              |
+| Developer           | Run tests, extend tool coverage, maintain docs and CI                             |
+
+## Functional requirements
+
+### FR-1 — Connectivity
+
+- FR-1.1: `get_status` returns the Dolibarr version and access-lock state.
+- FR-1.2: `test_connection` / `python -m dolibarr_mcp.test_connection` validates URL + API key standalone
+  before wiring into an MCP host.
+
+### FR-2 — CRUD tool groups
+
+Each resource group exposes list, get-by-id/ref, create, update, delete (where the API allows):
+
+- FR-2.1 Users: `get_users`, `get_user_by_id`, `create_user`, `update_user`, `delete_user`
+- FR-2.2 Customers (third parties): `get_customers`, `get_customer_by_id`, `create_customer`,
+  `update_customer`, `delete_customer`. `get_customers` accepts an optional `client` filter (thirdparty
+  type: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect) sent via `sqlfilters`; `update_customer`
+  accepts `client` and `idprof1`-`idprof6` (the API maps `idprof1`/`idprof2`/ `idprof3` to
+  siren/siret/ape — `siren`/`siret` property names are not written).
+- FR-2.3 Products: `get_products`, `get_product_by_id`, `create_product`, `update_product`,
+  `delete_product`
+- FR-2.4 Invoices: `get_invoices`, `get_invoice_by_id`, `create_invoice`, `create_invoice_draft`,
+  `update_invoice`, `delete_invoice`, `add_invoice_line`, `update_invoice_line`, `delete_invoice_line`
+- FR-2.5 Orders: `get_orders`, `get_order_by_id`, `create_order`, `update_order`, `delete_order`;
+  `get_orders` accepts a `ref` filter (prefix match on the order number via `sqlfilters`).
+- FR-2.6 Projects: `get_projects`, `get_project_by_id`, `create_project`, `update_project`,
+  `delete_project`; `get_projects` accepts a `ref` filter (prefix match via `sqlfilters`).
+- FR-2.7 Contacts: `get_contacts`, `get_contact_by_id`, `create_contact`, `update_contact`,
+  `delete_contact`
+- FR-2.8 Tickets: `get_tickets`, `get_ticket_by_ref`, `create_ticket`, `add_ticket_message`,
+  `update_ticket`
+
+Acceptance: every tool returns structured JSON; errors are returned as structured error results, never as
+unhandled exceptions.
+
+### FR-3 — Server-side search (token efficiency)
+
+- FR-3.1: `search_products_by_ref`, `search_products_by_label`, `resolve_product_ref`,
+  `search_customers`, `search_projects`, `search_tickets` filter server-side via Dolibarr `sqlfilters` so
+  the agent never paginates thousands of records.
+- FR-3.2: SQL filter values are escaped (`_escape_sqlfilter`) to prevent injection through tool
+  arguments; apostrophes and parentheses are mapped to the LIKE wildcard `_` because Dolibarr's
+  sqlfilters parser rejects a parenthesis inside a criterion value (HTTP 400 on the whole filter).
+- FR-3.3:
+  `search_invoice_lines(query, match=contains|exact, invoice_type=customer|supplier|any, max_invoices)`
+  scans the most recent invoices (up to `max_invoices` per type) and matches line descriptions
+  case-insensitively (`exact` requires the full description). Results carry `invoice_ref` / `invoice_id`
+  / `socid` to trace the purchase back.
+
+### FR-4 — Documents
+
+- FR-4.1: `get_documents` lists files attached to an object by ref or id, with an optional local
+  `filename_contains` filter on file names.
+- FR-4.2: `download_document` returns a file as an embedded MCP resource (10 MB limit) and extracts files
+  embedded in a PDF (e.g. Factur-X `factur-x.xml`) as text.
+
+### FR-5 — Transports
+
+- FR-5.1: STDIO transport by default (`python -m dolibarr_mcp.dolibarr_mcp_server`).
+- FR-5.2: Streamable HTTP transport when `MCP_TRANSPORT=http`, with OAuth2 (SmartAuth) auth by default,
+  optional CORS (`MCP_CORS_ORIGINS`), and loopback-only default binding.
+- FR-5.3: Docker Compose service publishes the HTTP listener on `127.0.0.1` only by default.
+- FR-5.4: HTTP authentication defaults to OAuth2 access tokens issued by the SmartAuth module on the
+  Dolibarr instance (`MCP_AUTH_MODE=oauth`): RS256 JWTs validated against the issuer JWKS (`OAUTH_ISSUER`
+  derived from `DOLIBARR_URL`, `OAUTH_JWKS_URI`, optional `OAUTH_AUDIENCE` and `OAUTH_REQUIRED_SCOPES`
+  checks); `/.well-known/oauth-protected-resource` (RFC 9728) is published with `MCP_PUBLIC_URL` (when
+  set) as the resource identifier so clients behind a reverse proxy validate the origin correctly, and
+  with `scopes_supported` advertised (default `openid`, plus the `OAUTH_REQUIRED_SCOPES` values).
+- FR-5.5: `MCP_AUTH_MODE=token` keeps the legacy static bearer (`MCP_HTTP_TOKEN`), used automatically as
+  fallback when no OAuth issuer can be derived but a token is set.
+- FR-5.6: after OAuth validation, the server resolves the authenticated user's own `llx_user.api_key`
+  (`GET /users/{id}` from the `usr:<id>` sub claim, bootstrap key, cached per user) and runs Dolibarr API
+  calls with it via the `current_oauth_api_key` context var; `DOLIBARR_API_KEY` is then only the
+  bootstrap key.
+- FR-5.7: the per-user API key is preferably read from the `dolibarr_api_key` claim of the SmartAuth
+  userinfo endpoint (access token sent as `Authorization: Bearer`, cached per token `sub`), so tool calls
+  run with the OAuth-authenticated user's own key without any bootstrap call; this requires the
+  `dolibarr_api` scope (recommended `OAUTH_REQUIRED_SCOPES=openid dolibarr_api`). The FR-5.6 bootstrap
+  read remains the fallback.
+
+### FR-6 — Tool policy
+
+- FR-6.1: `MCP_READ_ONLY=true` exposes only read tools (no create/update/delete/validate).
+- FR-6.2: `dolibarr_raw_api` is disabled unless `MCP_ENABLE_RAW_API=true`.
+
+### FR-7 — Accounting and back-office toolset (issue #37)
+
+- FR-7.1 Error surfacing: every 4xx/5xx tool result carries the Dolibarr raw error body plus HTTP status,
+  `correlation_id` and endpoint (sub-issue 5).
+- FR-7.2 Dictionaries: `get_dictionary(name)` reads setup dictionaries, incl. `payment_types` and
+  `event_types` (8).
+- FR-7.3 Contacts: `update_contact` sends `socid` and `fk_soc` together; the phone null-read quirk is
+  documented (12).
+- FR-7.4 Third-party search: `search_thirdparties(query, kind=customer|supplier|any)` with apostrophe
+  wildcard (13).
+- FR-7.5 Supplier invoices: `get_supplier_invoices` (compact, single-condition filters, `ref_supplier`),
+  `create_supplier_invoice` (`type=2` for credit note), `add_supplier_invoice_line` /
+  `update_supplier_invoice_line` (description/pu_ht only), `validate_supplier_invoice`,
+  `set_supplier_invoice_to_draft`, `set_supplier_invoice_paid`, `update_supplier_invoice`; adding a line
+  to a validated invoice returns an explicit error (2).
+- FR-7.6 Payments: `pay_supplier_invoice` (query-param contract, VIR code via dictionary,
+  `closepaidinvoices` yes/no), `pay_invoice` guards supplier ids to `pay_supplier_invoice`,
+  `get_invoice_payments(invoice_id, direction)` (1).
+- FR-7.7 Social contributions: `get_social_contributions` (compact), `create_social_contribution` /
+  `update_social_contribution` (`fk_type`/period server names), `add_social_contribution_payment`;
+  version-aware skip when the instance lacks `/socialcontributions` (3).
+- FR-7.8 Bank: `get_bank_accounts`, `get_bank_lines` (single-condition no-prefix filters, merged
+  locally), `get_bank_line_links` (batch), `create_bank_line` (4).
+- FR-7.9 Documents: `upload_document` / `delete_document` (JSON body, modulepart path conventions incl.
+  supplier_invoice numeric prefix, tax, bank; a 404 delete counts as success); `get_documents` /
+  `download_document` extended to supplier_invoice/tax/bank with explicit degradation when listing
+  endpoints fail (6, 7).
+- FR-7.10 Tasks/time: `create_task`, `add_task_time` / `update_task_time` / `delete_task_time`,
+  `get_task_timespent`, `get_project_timespent` (timespent_line\_\* mapping, `total_duration`, fallback
+  reads) (9).
+- FR-7.11 Fichinter: `get_interventions` (optional `ref` prefix filter via `sqlfilters`),
+  `get_intervention`, `create_intervention`, `add_intervention_line` (description/date/duration) (10).
+- FR-7.12 Agenda: `create_agenda_event` (`type_code` via dictionary, e.g. AC_TEL), `get_agenda_event`;
+  `contact_id` is not persisted upstream (11).
+
+### FR-8 — Supplier recurring invoice templates
+
+- FR-8.1: `get_supplier_invoice_templates` lists templates (llx_facture_fourn_rec), optionally per
+  supplier (`supplier_id` → `sqlfilters (t.fk_soc:=:N)`), as compact rows (id, ref, title, ref_supplier,
+  socid).
+- FR-8.2: `get_supplier_invoice_template` returns one template with its lines (llx_facture_fourn_det_rec)
+  as compact rows (id, description, pu_ht, qty, tva_tx).
+- FR-8.3: `update_supplier_invoice_template` updates title (label alias) and `ref_supplier`;
+  `update_supplier_invoice_template_line` updates a line's `pu_ht`/`qty` with read-merge-PUT (a PUT
+  resets unsent fields).
+- FR-8.4 Endpoint availability: stock Dolibarr (21.0.0, 24.0.4, upstream develop) exposes no REST route
+  for these objects (only customer templates via `/invoices/templates`). The tools call the would-be
+  `supplierinvoices/templates` route; when it is absent — HTTP 404/501, or 400 "invalid value specified
+  for `id`" because the router falls through to `supplierinvoices/{id}` (verified on 21.0.0 and 24.0.4) —
+  they return a structured error naming the missing endpoint and the UI path
+  (`fourn/facture/card-rec.php`), and start working automatically once a release ships the endpoint. No
+  DB access layer is added — the server stays a pure REST client. Integration tests skip on those
+  statuses (same guard pattern as FR-7.7).
+
+### FR-9 — Customer enrichment workflow (client feedback)
+
+Driven by real client usage: every `dolibarr_raw_api` call in the enrichment session corresponded to a
+missing typed tool. The evolution rule is: turn recurrent operations into typed tools, keep the raw API
+as a documented fallback. Priorities 1/3/5 cover ~90% of the session's calls; 2/4 close the workflow
+(dedup + marking); 6-10 are server quality of service.
+
+- FR-9.1: `get_customers` gains optional server-side filters and projection: `idprof2_empty` (bool →
+  `sqlfilters` matching NULL or empty `t.siret` — the DB column behind the idprof2 API property),
+  `sort_by` (`id`|`name`|`client`) + `sort_order` (`asc`|`desc`) mapped to `sortfield`/`sortorder`, and
+  `fields` (comma-separated list projected locally from an allowlist: `id`, `name`, `address`, `zip`,
+  `town`, `client`, `idprof1`, `idprof2`, plus `email`, `phone`, `status`, `code_client`, `ref`). The
+  existing `client` filter is unchanged. `town_contains` filters the town LOCALLY (case-insensitive
+  substring) with internal auto-pagination (max 50 upstream pages, `page` ignored) — the only way to find
+  literal '(', '%', quotes that SQL LIKE cannot match (a parenthesis in a sqlfilters value is a 400; '%'
+  stays a wildcard).
+- FR-9.2: `search_thirdparties` gains optional `siren` and `siret` exact-match filters sent as
+  `sqlfilters` on the real DB columns `t.siren`/`t.siret` (NOT `t.idprof1`/`t.idprof2`, which are API
+  property names only and raise 503 "Unknown column" on 21.0.0 and 24.0.4); values escaped with
+  `_escape_sqlfilter`; at least one of `query`, `siren`, `siret` is required. Used for deduplication
+  before any record creation.
+- FR-9.3: `update_customer` keeps an explicit allowlist of correctable fields — `name`, `email`, `phone`,
+  `address`, `zip`, `town`, `status`, `client`, `idprof1`-`idprof6` — enforced by
+  `additionalProperties: false`; the description names the correctable CRM data fields so data errors
+  (wrong postal code, misspelled name) can be fixed without the raw API.
+- FR-9.4: status marking inside the record itself: `get_categories(type=thirdparty, query?)` lists tags
+  (optional local label filter) and
+  `set_thirdparty_category(customer_id, category_id, action=add|remove)` links/unlinks via
+  `POST|DELETE /categories/{id}/objects/thirdparty/{customer_id}` (e.g. a "closed in Sirene" tag).
+- FR-9.5: `batch_update_customers(items)` where each item is `{customer_id, ...allowlisted fields}`;
+  returns one result entry per item (`{customer_id, ok, result|error}`), each successful update carrying
+  the full updated third party so verification needs no second call. Registered as a write tool (`batch_`
+  prefix added to the write-tool prefixes), hidden in `MCP_READ_ONLY`.
+- FR-9.6: self-contained tool descriptions: required arguments, a minimal call example, value semantics
+  (`client`: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect) and trigger vocabulary (SIREN, SIRET,
+  prospect, idprof) — no parameter should require the raw API to be understood.
+- FR-9.7: pagination contract served by `get_docs`: list tools expose `limit` and a 1-based `page`
+  (translated to Dolibarr's 0-based page; offset = (page-1)\*limit, implicit); there is NO has_more flag
+  — page until a page returns fewer rows than `limit` or a 404 empty result. Strict backward
+  compatibility: the client caches the schema at connector registration, so all additions are optional
+  parameters; no existing argument changes semantics; legacy arguments are converted, never rejected.
+- FR-9.8: server-served knowledge: `get_docs` returns the Dolibarr version, the table of wrapped
+  endpoints, pagination limits and known quirks (e.g. `update_customer` returns the full third party;
+  `get_customer_by_id` is slower than `update_customer`); `feedback(message, tool?)` journals one JSON
+  line per client difficulty (only the two declared fields are logged — never arbitrary payloads).
+- FR-9.9: every `dolibarr_raw_api` call is logged with method + endpoint path only (identifiers, never
+  `params`/`data` payloads); a recurrent raw endpoint is the signal for the next typed tool.
+- FR-9.10: the raw API stays available as a documented fallback (uncovered modules, extrafields, one-off
+  operations) with an optional `confirmation_reason` argument that is logged with the call; the goal is a
+  zero usage rate in steady state, not its removal.
+
+## Data model
+
+The server is stateless; it holds only:
+
+- `Config` (pydantic-settings): `DOLIBARR_URL`, `DOLIBARR_API_KEY`, transport/security/logging options
+  loaded from environment and `.env`.
+- An `aiohttp.ClientSession` per run, authenticated with the `DOLAPIKEY` header.
+- MCP tool registry: a static dict of tool name → handler, filtered by policy at list time.
+
+All business data lives in the Dolibarr instance; the server never persists it.
+
+## Non-functional requirements
+
+- NFR-1 Security: some authentication mandatory for non-loopback HTTP (OAuth2/SmartAuth by default,
+  legacy bearer token optional); `DOLAPIKEY` never logged; raw API tool off by default; read-only mode
+  available.
+- NFR-2 Reliability: HTTP client retries with backoff (`max_retries`, `retry_backoff_seconds`).
+- NFR-3 Observability: logs to stderr (STDIO) with configurable `LOG_LEVEL`; structured error results
+  include correlation ids.
+- NFR-4 Testability: unit tests mock the HTTP layer; `integration`-marked tests hit a real instance and
+  are skipped without credentials.
+- NFR-5 Packaging: `pip install -e .` with a `dolibarr-mcp` console entry point; Docker image via
+  `docker/Dockerfile`.
+
+## Acceptance criteria summary
+
+- `pytest` passes (unit suite) without a live Dolibarr instance.
+- `pytest -m integration` passes against a real instance when credentials are provided.
+- STDIO server starts and answers `tools/list` with the policy-filtered tool set.
+- HTTP server refuses non-loopback bind without authentication (OAuth2 issuer or `MCP_HTTP_TOKEN`).
+- Pre-commit hooks (`.pre-commit-config.yaml`) pass on all files.
+
+## Out of scope
+
+- Modifying or proxying the Dolibarr core; this is a client only.
+- Row-level permissions beyond what the Dolibarr API key grants.
+- A web UI of its own; MCP hosts provide the interface.
+- Support for Dolibarr versions older than the REST API surface used here.

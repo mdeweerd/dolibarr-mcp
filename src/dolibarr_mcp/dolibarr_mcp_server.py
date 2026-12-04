@@ -476,7 +476,7 @@ async def handle_list_tools(request: ListToolsRequest):
     capability cache and re-probe.
     """
     config = Config()
-    meta = request.params.meta if request.params else None
+    meta = request.params.meta if request is not None and request.params else None
     no_cache = bool((meta.model_extra or {}).get("no-cache", False)) if meta else False
     tools = [tool for tool in _all_tools() if is_tool_allowed(tool.name, config)]
     if not await _endpoint_available("socialcontributions", no_cache=no_cache):

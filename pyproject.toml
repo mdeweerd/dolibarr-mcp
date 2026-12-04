@@ -116,4 +116,5 @@ disable = [
     "broad-exception-caught",
     "redefined-builtin",
     "implicit-str-concat",
+    "no-member",
 ]

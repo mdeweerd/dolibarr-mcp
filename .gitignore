@@ -89,9 +89,9 @@ logs/
 *.swp
 *~
 
-# graft's local graph cache — regenerable, not committed (run `graft build`).
-/graft/
+# Local-only files — not committed
+/AGENTS.md
+/.trail/
 
-# Local tool working directories
-trail/
-.trail/
+# Local planning-doc backups — regenerable, not committed
+backups/
