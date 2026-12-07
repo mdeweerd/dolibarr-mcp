@@ -288,5 +288,130 @@ class TestDolibarrIntegration:
                 pytest.fail(f"API connection failed: {e}")
 
 
+class TestDolibarrErrorTransmission:
+    """Transmission rules: a Dolibarr error must never be masked or rewritten by the bridge."""
+
+    @staticmethod
+    def _client() -> DolibarrClient:
+        config = Config(
+            dolibarr_url="https://test.dolibarr.com/api/index.php",
+            api_key="test_key",
+        )
+        return DolibarrClient(config)
+
+    @staticmethod
+    def _mock_400(mock_request, body: str):
+        mock_response = AsyncMock()
+        mock_response.status = 400
+        mock_response.reason = "Bad Request"
+        mock_response.text.return_value = body
+        mock_request.return_value.__aenter__.return_value = mock_response
+
+    @pytest.mark.asyncio
+    @patch('aiohttp.ClientSession.request')
+    async def test_400_preserves_dolibarr_error_body_verbatim(self, mock_request):
+        """Rules 1 & 6: error.code / error.message and the exact received text are returned as-is."""
+        body = '{"error": {"code": 400, "message": "datepaye field missing"}}'
+        self._mock_400(mock_request, body)
+
+        async with self._client() as client:
+            with pytest.raises(DolibarrAPIError) as exc_info:
+                await client.dolibarr_raw_api(
+                    method="POST",
+                    endpoint="supplierinvoices/5/payments",
+                    data={"amount": 100},
+                )
+
+        err = exc_info.value
+        assert err.status_code == 400
+        # Original Dolibarr body preserved, not replaced by a generic message
+        assert err.response_data["error"] == {"code": 400, "message": "datepaye field missing"}
+        assert err.response_data["message"] == "datepaye field missing"
+        assert str(err) == "datepaye field missing"
+        # Rule 6: exact text received from Dolibarr is always attached
+        assert err.response_data["dolibarr_raw_response"] == body
+
+    @pytest.mark.asyncio
+    @patch('aiohttp.ClientSession.request')
+    async def test_400_field_missing_fills_missing_fields_from_real_message(self, mock_request):
+        """Rules 3 & 5: 'X field missing' names the missing field, relayed without interpretation."""
+        self._mock_400(mock_request, '{"error": {"code": 400, "message": "chid field missing"}}')
+
+        async with self._client() as client:
+            with pytest.raises(DolibarrAPIError) as exc_info:
+                await client.dolibarr_raw_api(
+                    method="POST",
+                    endpoint="salaries/106/payments",
+                    data={"amounts": "3000"},
+                )
+
+        assert exc_info.value.response_data["missing_fields"] == ["chid"]
+        assert exc_info.value.response_data["message"] == "chid field missing"
+
+    @pytest.mark.asyncio
+    @patch('aiohttp.ClientSession.request')
+    async def test_400_amounts_must_be_keyed_by_salary_id(self, mock_request):
+        """Rules 4 & 5: 'amounts must be keyed by the salary id N' is relayed and parsed."""
+        self._mock_400(
+            mock_request,
+            '{"error": {"code": 400, "message": "amounts must be keyed by the salary id 106"}}',
+        )
+
+        async with self._client() as client:
+            with pytest.raises(DolibarrAPIError) as exc_info:
+                await client.dolibarr_raw_api(
+                    method="POST",
+                    endpoint="salaries/106/payments",
+                    data={"chid": 106, "amounts": "3000"},
+                )
+
+        err = exc_info.value.response_data
+        assert err["message"] == "amounts must be keyed by the salary id 106"
+        assert err["invalid_fields"][0]["field"] == "amounts"
+        assert "salary id 106" in err["dolibarr_raw_response"]
+
+    @pytest.mark.asyncio
+    @patch('aiohttp.ClientSession.request')
+    async def test_400_payment_error_markers_are_parsed(self, mock_request):
+        """Rule 5: 'Payment error' / 'Add payment to bank error' markers fill invalid_fields."""
+        self._mock_400(
+            mock_request,
+            '{"error": {"code": 400, "message": "Add payment to bank error: Payment error"}}',
+        )
+
+        async with self._client() as client:
+            with pytest.raises(DolibarrAPIError) as exc_info:
+                await client.dolibarr_raw_api(
+                    method="POST",
+                    endpoint="supplierinvoices/5/payments",
+                    params={"amount": 100},
+                )
+
+        fields = [f["field"] for f in exc_info.value.response_data["invalid_fields"]]
+        assert "payment" in fields
+        assert "bank_payment" in fields
+
+    @pytest.mark.asyncio
+    @patch('aiohttp.ClientSession.request')
+    async def test_request_body_is_transmitted_identically(self, mock_request):
+        """Rule 2: the JSON body (incl. nested objects like amounts keyed by id) is sent intact."""
+        mock_response = AsyncMock()
+        mock_response.status = 200
+        mock_response.text.return_value = '{"id": 1}'
+        mock_request.return_value.__aenter__.return_value = mock_response
+
+        payload = {"chid": 106, "amounts": {"106": "3000"}, "accountid": 1, "datepaye": 1735689600}
+        async with self._client() as client:
+            await client.dolibarr_raw_api(
+                method="POST",
+                endpoint="salaries/106/payments",
+                data=payload,
+            )
+
+        sent = mock_request.call_args.kwargs["json"]
+        assert sent == payload
+        assert sent["amounts"] == {"106": "3000"}
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
