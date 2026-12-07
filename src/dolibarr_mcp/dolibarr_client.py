@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -28,7 +28,7 @@ class DolibarrAPIError(Exception):
 
 
 class DolibarrValidationError(DolibarrAPIError):
-    """Raised for client-side validation failures before hitting the API."""
+    """Raised for validation failures (client-side pre-checks or HTTP 400 from Dolibarr)."""
 
 
 class DolibarrClient:
@@ -205,6 +205,69 @@ class DolibarrClient:
             "timestamp": self._now_iso(),
         }
 
+    @staticmethod
+    def _parse_dolibarr_error_fields(message: str) -> Tuple[List[str], List[Dict[str, str]]]:
+        """Derive missing/invalid fields from the real Dolibarr message.
+
+        Splits on the markers emitted by Dolibarr validation:
+        "X field missing", "X must be keyed by ...", "Payment error",
+        "Add payment to bank error". No field name is ever guessed.
+        """
+        if not message:
+            return [], []
+        missing = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s+field\s+missing", message)
+        invalid: List[Dict[str, str]] = []
+        keyed = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s+must\s+be\s+keyed\s+by", message)
+        if keyed:
+            invalid.append({"field": keyed.group(1), "message": message})
+        if "Payment error" in message:
+            invalid.append({"field": "payment", "message": message})
+        if "Add payment to bank error" in message:
+            invalid.append({"field": "bank_payment", "message": message})
+        return missing, invalid
+
+    def _build_api_error(
+        self,
+        endpoint: str,
+        status: int,
+        reason: str,
+        response_text: str,
+        response_data: Any,
+    ) -> Dict[str, Any]:
+        """Build an error payload that preserves the original Dolibarr response verbatim.
+
+        The Dolibarr body (error.code / error.message at minimum) is returned as-is;
+        the exact received text is always attached. missing_fields / invalid_fields
+        are filled from the real Dolibarr message, never from a generic text.
+        """
+        if isinstance(response_data, dict):
+            error_data = dict(response_data)
+        else:
+            error_data = {"raw_response": response_text}
+
+        dolibarr_message = self._upstream_message(response_data) or ""
+        if dolibarr_message:
+            error_data["message"] = dolibarr_message
+        elif "message" not in error_data:
+            error_data["message"] = f"HTTP {status}: {reason}"
+
+        # Always attach the exact text received from Dolibarr.
+        error_data["dolibarr_raw_response"] = response_text
+        error_data["status"] = status
+        error_data["endpoint"] = f"/{endpoint.lstrip('/')}"
+        error_data["timestamp"] = self._now_iso()
+
+        missing, invalid = self._parse_dolibarr_error_fields(dolibarr_message)
+        if not error_data.get("missing_fields"):
+            error_data["missing_fields"] = missing
+        if not error_data.get("invalid_fields"):
+            error_data["invalid_fields"] = invalid
+
+        if status >= 500:
+            error_data["correlation_id"] = self._generate_correlation_id()
+
+        return error_data
+
     def _apply_aliases(self, payload: Dict[str, Any], aliases: Dict[str, List[str]]) -> None:
         """Promote alias fields to canonical names."""
         for target, options in aliases.items():
@@ -327,7 +390,8 @@ class DolibarrClient:
                     # Handle error responses: for every HTTP status >= 400, keep
                     # Dolibarr's raw error JSON (status, code, message, details)
                     # verbatim and add correlation_id/endpoint on top, so the
-                    # caller always sees the server's own cause.
+                    # caller always sees the server's own cause. The exact
+                    # received text is always attached as dolibarr_raw_response.
                     if response.status >= 400:
                         correlation_id = self._generate_correlation_id()
                         error_data = self._build_http_error(
@@ -337,10 +401,12 @@ class DolibarrClient:
                             response_data=response_data,
                             correlation_id=correlation_id,
                         )
+                        error_data["dolibarr_raw_response"] = response_text
 
                         if response.status == 400:
                             # Keep the normalized wrapper fields when Dolibarr sent
-                            # them, plus the legacy "ref" heuristic.
+                            # them; otherwise derive them from the real Dolibarr
+                            # message, plus the legacy "ref" heuristic.
                             missing: List[str] = []
                             invalid: List[Dict[str, str]] = []
                             if isinstance(response_data, dict):
@@ -348,7 +414,10 @@ class DolibarrClient:
                                     missing = response_data.get("missing_fields") or []
                                 if "invalid_fields" in response_data:
                                     invalid = response_data.get("invalid_fields") or []
-                                if not missing and "ref" in str(error_data.get("message") or "").lower():
+                            if not missing and not invalid:
+                                message = str(error_data.get("message") or "")
+                                missing, invalid = self._parse_dolibarr_error_fields(message)
+                                if not missing and "ref" in message.lower():
                                     missing.append("ref")
                             error_data["missing_fields"] = missing
                             error_data["invalid_fields"] = invalid
@@ -369,7 +438,7 @@ class DolibarrClient:
                                 "Server error %s for %s (correlation_id=%s): %s",
                                 response.status,
                                 endpoint,
-                                correlation_id,
+                                error_data.get("correlation_id"),
                                 response_text[:500],
                             )
 
