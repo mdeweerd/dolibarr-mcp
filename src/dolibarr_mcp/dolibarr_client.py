@@ -2926,6 +2926,90 @@ class DolibarrClient:
         return await self.request("POST", f"socialcontributions/{contribution_id}/payments", data=payload)
 
     # ============================================================================
+    # VAT PAYMENTS (API only)
+    # ============================================================================
+
+    async def pay_vat(
+        self,
+        declaration_id: int,
+        amount: float,
+        datepaye: Any,
+        payment_type_id: int,
+        accountid: int,
+        num_payment: Optional[str] = None,
+        note: Optional[str] = None,
+        closepaidvat: int = 1,
+    ) -> Dict[str, Any]:
+        """Record a payment on a VAT declaration via POST /vatpayments/{id}/payments.
+
+        API-only (requires Dolibarr >= 25, endpoint added by PR #39088 and fixed by
+        PR #40767). The endpoint writes the payment (llx_payment_vat) and its bank
+        line (llx_bank) in a single transaction and marks the declaration paid when
+        fully settled. Dolibarr error bodies (400/404) are relayed verbatim by
+        _make_request.
+
+        @param declaration_id  llx_tva.rowid of the VAT declaration ({id} in the URL)
+        @param amount          payment amount, positive (the bank line is signed negative server-side)
+        @param datepaye       unix timestamp or 'YYYY-MM-DD' (taken at noon, as the UI form)
+        @param payment_type_id llx_c_paiement id (VIR=2, PRE=3, CB=6 on this instance)
+        @param accountid       bank account id (llx_bank_account.rowid), required when bank module is on
+        @param num_payment     optional payment reference (stored as num_chq on the bank line)
+        @param note            optional note
+        @param closepaidvat    1 (default) to set llx_tva.paye=1 when fully paid, 0 otherwise
+        """
+        if not isinstance(declaration_id, int) or declaration_id <= 0:
+            raise DolibarrValidationError(
+                message="declaration_id must be a positive integer",
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=f"vatpayments/{declaration_id}/payments",
+                    message="declaration_id must be a positive integer",
+                ),
+            )
+        if not isinstance(amount, (int, float)) or isinstance(amount, bool) or amount <= 0:
+            raise DolibarrValidationError(
+                message="amount must be a positive number",
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=f"vatpayments/{declaration_id}/payments",
+                    message="amount must be a positive number",
+                ),
+            )
+        if isinstance(datepaye, str):
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?", datepaye):
+                raise DolibarrValidationError(
+                    message="datepaye must be a unix timestamp or a date YYYY-MM-DD",
+                    status_code=400,
+                    response_data=self._build_validation_error(
+                        endpoint=f"vatpayments/{declaration_id}/payments",
+                        message="datepaye must be a unix timestamp or a date YYYY-MM-DD",
+                    ),
+                )
+        elif not isinstance(datepaye, int) or isinstance(datepaye, bool) or datepaye <= 0:
+            raise DolibarrValidationError(
+                message="datepaye must be a unix timestamp or a date YYYY-MM-DD",
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=f"vatpayments/{declaration_id}/payments",
+                    message="datepaye must be a unix timestamp or a date YYYY-MM-DD",
+                ),
+            )
+
+        payload: Dict[str, Any] = {
+            "datepaye": datepaye,
+            "amount": amount,
+            "paiementtype": payment_type_id,
+            "accountid": accountid,
+            "closepaidvat": closepaidvat,
+        }
+        if num_payment is not None:
+            payload["num_payment"] = num_payment
+        if note is not None:
+            payload["note"] = note
+
+        return await self.request("POST", f"vatpayments/{declaration_id}/payments", data=payload)
+
+    # ============================================================================
     # RAW API CALL
     # ============================================================================
 
