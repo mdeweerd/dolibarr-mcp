@@ -452,6 +452,8 @@ def is_tool_allowed(name: str, config: Config) -> bool:
     return True
 
 
+VAT_PAYMENT_TOOLS = frozenset({"pay_vat"})
+
 SOCIAL_CONTRIBUTION_TOOLS = frozenset(
     {
         "get_social_contributions",
@@ -505,6 +507,8 @@ async def handle_list_tools(request: ListToolsRequest):
     tools = [tool for tool in _all_tools() if is_tool_allowed(tool.name, config)]
     if not await _endpoint_available("socialcontributions", no_cache=no_cache):
         tools = [tool for tool in tools if tool.name not in SOCIAL_CONTRIBUTION_TOOLS]
+    if not await _endpoint_available("vatpayments", no_cache=no_cache):
+        tools = [tool for tool in tools if tool.name not in VAT_PAYMENT_TOOLS]
     return tools
 
 
@@ -3345,6 +3349,58 @@ def _all_tools():
                 "additionalProperties": False,
             },
         ),
+        # VAT Payments (API only: POST /vatpayments/{id}/payments, requires Dolibarr >= 25)
+        Tool(
+            name="pay_vat",
+            description=(
+                "Record a payment on a VAT declaration (CA3) via the REST API only: "
+                "POST /vatpayments/{declaration_id}/payments. The payment and its bank line are "
+                "written in a single transaction server-side; the declaration is marked paid "
+                "(paye=1) when fully settled. Requires Dolibarr >= 25 (endpoint added by "
+                "Dolibarr PR #39088, fixed by PR #40767); on older versions Dolibarr's error "
+                "(e.g. 404) is returned verbatim. payment_type_id uses llx_c_paiement ids "
+                "(VIR=2, PRE=3, CB=6 on this instance)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "declaration_id": {
+                        "type": "integer",
+                        "description": "llx_tva.rowid of the VAT declaration to pay (the {id} of the URL)",
+                    },
+                    "amount": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Payment amount in EUR, positive (e.g. 673.00). The bank line is signed negative server-side.",
+                    },
+                    "datepaye": {
+                        "anyOf": [{"type": "integer"}, {"type": "string"}],
+                        "description": "Payment date: unix timestamp, or 'YYYY-MM-DD' (taken at noon, as the UI form)",
+                    },
+                    "payment_type_id": {
+                        "type": "integer",
+                        "description": "llx_c_paiement id of the payment mode (VIR=2, PRE=3, CB=6)",
+                    },
+                    "accountid": {
+                        "type": "integer",
+                        "description": "Bank account id (llx_bank_account.rowid), e.g. 1 for the CCP account",
+                    },
+                    "num_payment": {
+                        "type": "string",
+                        "description": "Payment reference, e.g. 'TVA1-112026-3310CA3' (stored as num_chq on the bank line)",
+                    },
+                    "note": {"type": "string", "description": "Optional note on the payment"},
+                    "closepaidvat": {
+                        "type": "integer",
+                        "enum": [0, 1],
+                        "default": 1,
+                        "description": "1 (default) to mark the declaration paid when fully settled, 0 otherwise",
+                    },
+                },
+                "required": ["declaration_id", "amount", "datepaye", "payment_type_id", "accountid"],
+                "additionalProperties": False,
+            },
+        ),
         # Raw API Access
         Tool(
             name="dolibarr_raw_api",
@@ -4130,6 +4186,18 @@ async def handle_call_tool(name: str, arguments: dict):
                 result = await client.update_ticket(ticket_id=ticket_id, ref=ref, **arguments)
 
             # Raw API Access
+            elif name == "pay_vat":
+                result = await client.pay_vat(
+                    declaration_id=arguments["declaration_id"],
+                    amount=arguments["amount"],
+                    datepaye=arguments["datepaye"],
+                    payment_type_id=arguments["payment_type_id"],
+                    accountid=arguments["accountid"],
+                    num_payment=arguments.get("num_payment"),
+                    note=arguments.get("note"),
+                    closepaidvat=arguments.get("closepaidvat", 1),
+                )
+
             elif name == "dolibarr_raw_api":
                 confirmation_reason = arguments.pop("confirmation_reason", None)
                 # FR-9.9: journal identifiers only — method + endpoint path (+ reason), never params/data payloads.
