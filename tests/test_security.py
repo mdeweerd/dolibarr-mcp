@@ -55,6 +55,17 @@ async def test_call_tool_rejects_disabled_tool(monkeypatch):
     assert payload["status"] == 403
 
 
+def test_get_customers_schema_stays_backward_compatible():
+    # FR-9.7: new filters are optional; the required list must not grow.
+    tool = next(t for t in srv._all_tools() if t.name == "get_customers")
+    schema = tool.inputSchema
+    assert schema.get("required", []) == []
+    for param in ("limit", "page", "client"):
+        assert param in schema["properties"]
+    for param in ("idprof2_empty", "sort_by", "sort_order", "fields"):
+        assert param in schema["properties"]
+
+
 def test_defaults_are_safe():
     cfg = _cfg()
     assert cfg.mcp_http_host == "127.0.0.1"

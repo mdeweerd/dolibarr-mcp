@@ -50,6 +50,14 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 - `get_customers` accepts an optional `client` filter (0=Other, 1=Customer, 2=Prospect,
   3=Customer+Prospect), sent to Dolibarr as `sqlfilters=(t.client:=:N)` on `GET /thirdparties`.
 
+- `get_customers` accepts new optional filters, all combinable with `client` (FR-9.1):
+  `idprof2_empty=true` keeps only rows whose SIRET (`idprof2`) is NULL or '' (`sqlfilters`
+  `(t.idprof2:is:null) OR (t.idprof2:='')`); `sort_by` (`id`|`name`|`client`) with `sort_order`
+  (`asc`|`desc`) is sent server-side as `sortfield`/`sortorder`; `fields` is an allowlist (`id`, `ref`,
+  `name`, `address`, `zip`, `town`, `client`, `status`, `email`, `phone`, `code_client`, `idprof1`,
+  `idprof2`) projected locally to keep responses small. All new parameters are optional — existing calls
+  are unchanged.
+
 - `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
   which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
   customer/supplier flags (`client`/`fournisseur`), a different semantic.
