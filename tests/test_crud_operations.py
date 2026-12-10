@@ -146,6 +146,24 @@ class TestCRUDOperations:
         assert sqlfilters == "(t.client:=:0) AND ((t.siret:is:null) OR (t.siret:=:''))"
 
     @pytest.mark.asyncio
+    async def test_get_customers_ids_filter(self, client):
+        """ids=[...] re-reads a batch in ONE call via sqlfilters on t.rowid."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [{"id": 12}, {"id": 42}]
+            rows = await client.get_customers(ids=[12, 42])
+        params = mock_request.call_args.kwargs["params"]
+        assert params["sqlfilters"] == "((t.rowid:=:12) OR (t.rowid:=:42))"
+        assert params["limit"] >= 2
+        assert rows == [{"id": 12}, {"id": 42}]
+
+    @pytest.mark.asyncio
+    async def test_get_customers_empty_ids_returns_empty_without_http(self, client):
+        with patch.object(client, "request") as mock_request:
+            rows = await client.get_customers(ids=[])
+        assert rows == []
+        mock_request.assert_not_called()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "sort_by, sort_order, field, order",
         [
@@ -288,6 +306,15 @@ class TestCRUDOperations:
             with pytest.raises(ValueError, match="customer_id"):
                 await client.batch_update_customers([{"name": "no id"}])
             mock_request.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_batch_update_customers_accepts_notes(self, client):
+        """note_private/note_public are in the batch allowlist and reach the PUT payload."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"id": 5, "note_private": "np", "note_public": "pub"}
+            results = await client.batch_update_customers([{"customer_id": 5, "note_private": "np", "note_public": "pub"}])
+        assert results[0]["ok"] is True
+        assert mock_request.call_args.kwargs["data"] == {"note_private": "np", "note_public": "pub"}
 
     @pytest.mark.asyncio
     async def test_get_categories_sends_type_param(self, client):
