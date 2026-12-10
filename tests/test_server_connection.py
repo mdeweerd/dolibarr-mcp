@@ -131,18 +131,18 @@ class _ProbeClient200:
 @pytest.mark.asyncio
 async def test_pay_vat_hidden_when_vatpayments_route_absent(monkeypatch):
     """On Dolibarr 24 (no /vatpayments route, 404) pay_vat is not proposed as a tool."""
-    dolibarr_mcp_server._vatpayments_api_cache.clear()
-    monkeypatch.setattr(dolibarr_mcp_server, "Config", lambda: _cfg_with_url())
+    dolibarr_mcp_server._capability_cache.clear()
+    monkeypatch.setattr(dolibarr_mcp_server, "Config", _cfg_with_url)
     monkeypatch.setattr(dolibarr_mcp_server, "DolibarrClient", _ProbeClient404)
-    names = [t.name for t in await dolibarr_mcp_server.handle_list_tools()]
+    names = [t.name for t in await dolibarr_mcp_server.handle_list_tools(None)]
     assert "pay_vat" not in names
 
 
 @pytest.mark.asyncio
 async def test_pay_vat_listed_when_vatpayments_route_present(monkeypatch):
     """On Dolibarr >= 25 the route answers 200 and pay_vat is listed."""
-    dolibarr_mcp_server._vatpayments_api_cache.clear()
-    monkeypatch.setattr(dolibarr_mcp_server, "Config", lambda: _cfg_with_url())
+    dolibarr_mcp_server._capability_cache.clear()
+    monkeypatch.setattr(dolibarr_mcp_server, "Config", _cfg_with_url)
     monkeypatch.setattr(dolibarr_mcp_server, "DolibarrClient", _ProbeClient200)
-    names = [t.name for t in await dolibarr_mcp_server.handle_list_tools()]
+    names = [t.name for t in await dolibarr_mcp_server.handle_list_tools(None)]
     assert "pay_vat" in names
