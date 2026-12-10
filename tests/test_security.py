@@ -101,6 +101,8 @@ def test_update_customer_schema_is_an_explicit_allowlist():
         "idprof5",
         "idprof6",
         "client",
+        "note_private",
+        "note_public",
     }
     assert set(schema["properties"]) == expected
 
