@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import sys
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -24,6 +25,7 @@ from mcp.types import (
     BlobResourceContents,
     CallToolResult,
     EmbeddedResource,
+    ListToolsRequest,
     TextContent,
     Tool,
 )
@@ -450,11 +452,60 @@ def is_tool_allowed(name: str, config: Config) -> bool:
     return True
 
 
+SOCIAL_CONTRIBUTION_TOOLS = frozenset(
+    {
+        "get_social_contributions",
+        "create_social_contribution",
+        "update_social_contribution",
+        "add_social_contribution_payment",
+    }
+)
+
+# Probe results are cached for 6 hours: endpoint -> (monotonic timestamp, available).
+CAPABILITY_CACHE_TTL_SECONDS = 6 * 3600
+_capability_cache: dict[str, tuple[float, bool]] = {}
+
+
+async def _endpoint_available(endpoint: str, *, no_cache: bool = False) -> bool:
+    """Probe whether a Dolibarr endpoint exists on the configured instance.
+
+    A 404 or 501 means the API class is not shipped/active (e.g. /socialcontributions
+    before Dolibarr 25) and the endpoint is reported unavailable. Any other error is
+    treated as available (fail open) so transient failures never hide tools. Results
+    are cached for CAPABILITY_CACHE_TTL_SECONDS unless ``no_cache`` is set.
+    """
+    now = time.monotonic()
+    if not no_cache:
+        cached = _capability_cache.get(endpoint)
+        if cached is not None and now - cached[0] < CAPABILITY_CACHE_TTL_SECONDS:
+            return cached[1]
+    available = True
+    try:
+        async with DolibarrClient(Config()) as client:
+            await client.request("GET", endpoint, params={"limit": 1})
+    except DolibarrAPIError as exc:
+        if exc.status_code in (404, 501):
+            available = False
+    _capability_cache[endpoint] = (now, available)
+    return available
+
+
 @server.list_tools()
-async def handle_list_tools():
-    """List the tools allowed by the current configuration."""
+async def handle_list_tools(request: ListToolsRequest):
+    """List the tools allowed by the current configuration.
+
+    Tools whose Dolibarr endpoint does not exist on the instance (probed once, cached
+    6 hours) are hidden. The MCP spec only defines ``cursor`` on ``tools/list``, but
+    ``_meta`` accepts arbitrary keys: pass ``_meta: {"no-cache": true}`` to bypass the
+    capability cache and re-probe.
+    """
     config = Config()
-    return [tool for tool in _all_tools() if is_tool_allowed(tool.name, config)]
+    meta = request.params.meta if request is not None and request.params else None
+    no_cache = bool((meta.model_extra or {}).get("no-cache", False)) if meta else False
+    tools = [tool for tool in _all_tools() if is_tool_allowed(tool.name, config)]
+    if not await _endpoint_available("socialcontributions", no_cache=no_cache):
+        tools = [tool for tool in tools if tool.name not in SOCIAL_CONTRIBUTION_TOOLS]
+    return tools
 
 
 def _all_tools():
