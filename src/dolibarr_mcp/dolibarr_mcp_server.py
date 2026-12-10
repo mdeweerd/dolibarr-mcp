@@ -861,6 +861,14 @@ def _all_tools():
                             'Example: {"town_contains": "("} lists all third parties whose town contains a parenthesis.'
                         ),
                     },
+                    "ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": (
+                            "Optional list of customer IDs to re-read in ONE call (server-side filter on t.rowid). "
+                            'Example: {"ids": [12, 13, 42]} — use this instead of one get_customer_by_id per record.'
+                        ),
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -923,8 +931,8 @@ def _all_tools():
                 'optional and only the sent fields are updated. Example: {"customer_id": 42, "zip": "20200", '
                 '"town": "Bastia"} fixes a postal code/city. Correctable fields: name, email, phone, address, '
                 "zip, town, status (1=Active, 0=Inactive), client (thirdparty type: 0=Other, 1=Customer, 2=Prospect, "
-                "3=Customer+Prospect), idprof1 (SIREN), idprof2 (SIRET), idprof3 (APE/NAF), idprof4-6. The call "
-                "returns the FULL updated third party, so the result can be verified without a second call."
+                "3=Customer+Prospect), idprof1 (SIREN), idprof2 (SIRET), idprof3 (APE/NAF), idprof4-6, note_private, "
+                "note_public. The call returns the FULL updated third party, so the result can be verified without a second call."
             ),
             inputSchema={
                 "type": "object",
@@ -962,6 +970,14 @@ def _all_tools():
                         "type": "integer",
                         "description": "Thirdparty type: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect (llx_societe.client). Send as 'client', not 'type': 'type' maps to customer/supplier.",
                     },
+                    "note_private": {
+                        "type": "string",
+                        "description": "Private/internal note (llx_societe.note_private)",
+                    },
+                    "note_public": {
+                        "type": "string",
+                        "description": "Public note (llx_societe.note_public), printed on documents",
+                    },
                 },
                 "required": ["customer_id"],
                 "additionalProperties": False,
@@ -975,7 +991,8 @@ def _all_tools():
                 '[{"customer_id": 12, "idprof1": "123456789", "idprof2": "12345678900012"}, '
                 '{"customer_id": 13, "client": 1}]}. Allowed fields per item (same allowlist as '
                 "update_customer): name, email, phone, address, zip, town, status, client (0=Other, "
-                "1=Customer, 2=Prospect, 3=Customer+Prospect), idprof1 (SIREN), idprof2 (SIRET), idprof3-6. "
+                "1=Customer, 2=Prospect, 3=Customer+Prospect), idprof1 (SIREN), idprof2 (SIRET), idprof3-6, "
+                "note_private, note_public. "
                 "Unknown fields are rejected before any call is made. Each result entry is "
                 "{customer_id, ok, result|error}; on success 'result' is the FULL updated third party, so "
                 "verification needs no extra call. A failing item does not stop the batch."
@@ -1014,6 +1031,14 @@ def _all_tools():
                                     "type": "integer",
                                     "enum": [0, 1, 2, 3],
                                     "description": "Thirdparty type: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect",
+                                },
+                                "note_private": {
+                                    "type": "string",
+                                    "description": "Private/internal note (llx_societe.note_private)",
+                                },
+                                "note_public": {
+                                    "type": "string",
+                                    "description": "Public note (llx_societe.note_public), printed on documents",
                                 },
                             },
                             "required": ["customer_id"],
@@ -3481,6 +3506,7 @@ async def handle_call_tool(name: str, arguments: dict):
                     sort_order=sort_order,
                     fields=arguments.get("fields"),
                     town_contains=arguments.get("town_contains"),
+                    ids=arguments.get("ids"),
                 )
 
             elif name == "get_customer_by_id":
