@@ -8,6 +8,11 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ### Added
 
+- Commercial proposals (quotes): `get_proposals` (compact list filtered by customer and status, sorted
+  and paginated), `get_proposal_by_id`, `create_proposal` (header and optional lines), `update_proposal`,
+  `delete_proposal`, `add_proposal_line`, `update_proposal_line`, `delete_proposal_line` and
+  `validate_proposal`. Dates are given as `YYYY-MM-DD`; `update_proposal` keeps the validity period,
+  which Dolibarr otherwise resets to its default on every header update.
 - Pre-commit configuration (`.pre-commit-config.yaml`): mdformat, pre-commit-hooks, yamllint, codespell,
   pyupgrade, bandit, autoflake, black, isort, flake8, pylint and mypy, every hook pinned by commit SHA.
   Enable locally with `pre-commit install`. Contributed by mdeweerd (#15 to #28).

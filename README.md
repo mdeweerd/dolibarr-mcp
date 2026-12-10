@@ -17,8 +17,8 @@ coverage, and contributor workflows.
 
 ## ✨ Features
 
-- **Full ERP coverage** – CRUD tools for users, customers, products, invoices, orders, contacts,
-  projects, and raw API access.
+- **Full ERP coverage** – CRUD tools for users, customers, products, invoices, proposals, orders,
+  contacts, projects, and raw API access.
 - **Advanced Search** – Server-side filtering for products, customers, and projects to minimize token
   usage and costs.
 - **Async/await HTTP client** – Efficient Dolibarr API wrapper with structured error handling.

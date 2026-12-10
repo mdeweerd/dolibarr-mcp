@@ -82,6 +82,9 @@ INVOICE_LIST_MAX_LIMIT = 200
 INVOICE_SORT_FIELDS = {"date": "t.datef", "ref": "t.ref", "id": "t.rowid"}
 INVOICE_STATUS_LABELS = {0: "draft", 1: "unpaid", 2: "paid", 3: "cancelled"}
 INVOICE_TYPE_LABELS = {0: "standard", 1: "replacement", 2: "credit_note", 3: "deposit"}
+PROPOSAL_SORT_FIELDS = {"date": "t.datep", "ref": "t.ref", "id": "t.rowid"}
+PROPOSAL_STATUS_LABELS = {0: "draft", 1: "validated", 2: "signed", 3: "not_signed", 4: "billed"}
+PROPOSAL_STATUS_CODES = {label: code for code, label in PROPOSAL_STATUS_LABELS.items()}
 
 
 def _to_iso_date(value: Any) -> str | None:
@@ -124,6 +127,24 @@ def _summarize_invoice(invoice: dict[str, Any]) -> dict[str, Any]:
         "paid": str(invoice.get("paye")) == "1",
         "remain_to_pay": invoice.get("remaintopay"),
         "project_id": _to_int(invoice.get("fk_project")),
+    }
+
+
+def _summarize_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the fields useful to list commercial proposals."""
+    status = _to_int(proposal.get("status", proposal.get("statut")))
+    return {
+        "id": _to_int(proposal.get("id")),
+        "ref": proposal.get("ref"),
+        "ref_client": proposal.get("ref_client") or None,
+        "socid": _to_int(proposal.get("socid")),
+        "date": _to_iso_date(proposal.get("date") or proposal.get("datep")),
+        "end_of_validity": _to_iso_date(proposal.get("fin_validite")),
+        "total_ht": proposal.get("total_ht"),
+        "total_tva": proposal.get("total_tva"),
+        "total_ttc": proposal.get("total_ttc"),
+        "status": PROPOSAL_STATUS_LABELS.get(status, status) if status is not None else None,
+        "project_id": _to_int(proposal.get("fk_project")),
     }
 
 
@@ -1106,6 +1127,204 @@ def _all_tools():
                 "additionalProperties": False,
             },
         ),
+        # Proposal (quote) Management
+        Tool(
+            name="get_proposals",
+            description=(
+                "List commercial proposals (quotes), newest first by default, optionally filtered by customer "
+                "and/or status. Resolve the customer's socid first (search_customers) and pass it as customer_id. "
+                "Returns a compact summary per proposal; use get_proposal_by_id for lines and full details."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "customer_id": {"type": "integer", "description": "Only proposals of this third party (socid)."},
+                    "status": {
+                        "type": "string",
+                        "enum": list(PROPOSAL_STATUS_CODES),
+                        "description": "Proposal status filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of proposals per page (default: 20, max: 200).",
+                        "default": 20,
+                        "minimum": 1,
+                        "maximum": 200,
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Zero-based page number (default: 0).",
+                        "default": 0,
+                        "minimum": 0,
+                    },
+                    "sort_by": {"type": "string", "enum": ["date", "ref", "id"], "default": "date"},
+                    "sort_order": {"type": "string", "enum": ["desc", "asc"], "default": "desc"},
+                    "full": {
+                        "type": "boolean",
+                        "description": "Return the raw Dolibarr objects instead of the compact summary.",
+                        "default": False,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_proposal_by_id",
+            description="Get one commercial proposal (quote), lines included, by its numeric Dolibarr ID.",
+            inputSchema={
+                "type": "object",
+                "properties": {"proposal_id": {"type": "integer", "description": "Numeric Dolibarr proposal ID."}},
+                "required": ["proposal_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="create_proposal",
+            description=(
+                "ALWAYS creates a new draft commercial proposal (quote). Resolve the customer ID and product IDs "
+                "first (search_customers, search_products_by_ref, resolve_product_ref). Lines can be given here "
+                "or added afterwards with add_proposal_line. Returns the new proposal_id; the proposal stays a "
+                "draft (PROV reference) until validate_proposal."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "customer_id": {"type": "integer", "description": "Customer ID (socid)"},
+                    "date": {"type": "string", "description": "Proposal date (YYYY-MM-DD, default: today)"},
+                    "validity_days": {"type": "integer", "description": "Validity period in days (Dolibarr default if omitted)"},
+                    "ref_client": {"type": "string", "description": "Customer's own reference"},
+                    "project_id": {"type": "integer", "description": "Linked project ID"},
+                    "payment_terms_id": {"type": "integer", "description": "Payment terms ID (c_payment_term rowid)"},
+                    "payment_mode_id": {"type": "integer", "description": "Payment method ID (c_paiement id)"},
+                    "note_public": {"type": "string", "description": "Public note, printed on the PDF"},
+                    "note_private": {"type": "string", "description": "Private note, internal only"},
+                    "lines": {
+                        "type": "array",
+                        "description": "Proposal lines (optional)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "desc": {
+                                    "type": "string",
+                                    "description": "Line description (HTML allowed). For a product line, extra text shown under the product label.",
+                                },
+                                "qty": {"type": "number", "description": "Quantity"},
+                                "subprice": {"type": "number", "description": "Unit price excluding tax"},
+                                "vat": {"type": "number", "description": "VAT rate in percent (e.g. 20)"},
+                                "remise_percent": {
+                                    "type": "number",
+                                    "description": "Line discount in percent (100 = free of charge)",
+                                },
+                                "product_id": {"type": "integer", "description": "Product or service ID to link (optional)"},
+                                "product_type": {"type": "integer", "description": "Type of line (0=Product, 1=Service)"},
+                            },
+                            "required": ["qty", "subprice"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["customer_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_proposal",
+            description="Update the header of an existing commercial proposal (dates, notes, references...).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "proposal_id": {"type": "integer", "description": "Proposal ID to update"},
+                    "date": {"type": "string", "description": "Proposal date (YYYY-MM-DD, default: today)"},
+                    "validity_days": {"type": "integer", "description": "Validity period in days (Dolibarr default if omitted)"},
+                    "ref_client": {"type": "string", "description": "Customer's own reference"},
+                    "project_id": {"type": "integer", "description": "Linked project ID"},
+                    "payment_terms_id": {"type": "integer", "description": "Payment terms ID (c_payment_term rowid)"},
+                    "payment_mode_id": {"type": "integer", "description": "Payment method ID (c_paiement id)"},
+                    "note_public": {"type": "string", "description": "Public note, printed on the PDF"},
+                    "note_private": {"type": "string", "description": "Private note, internal only"},
+                },
+                "required": ["proposal_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="delete_proposal",
+            description="Delete a commercial proposal",
+            inputSchema={
+                "type": "object",
+                "properties": {"proposal_id": {"type": "integer", "description": "Proposal ID to delete"}},
+                "required": ["proposal_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="add_proposal_line",
+            description="Add a line to a draft commercial proposal. Returns the new line ID.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "proposal_id": {"type": "integer", "description": "Proposal ID"},
+                    "desc": {
+                        "type": "string",
+                        "description": "Line description (HTML allowed). For a product line, extra text shown under the product label.",
+                    },
+                    "qty": {"type": "number", "description": "Quantity"},
+                    "subprice": {"type": "number", "description": "Unit price excluding tax"},
+                    "vat": {"type": "number", "description": "VAT rate in percent (e.g. 20)"},
+                    "remise_percent": {"type": "number", "description": "Line discount in percent (100 = free of charge)"},
+                    "product_id": {"type": "integer", "description": "Product or service ID to link (optional)"},
+                    "product_type": {"type": "integer", "description": "Type of line (0=Product, 1=Service)"},
+                },
+                "required": ["proposal_id", "qty", "subprice"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_proposal_line",
+            description="Update a line of a draft commercial proposal. Only the given fields change.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "proposal_id": {"type": "integer", "description": "Proposal ID"},
+                    "line_id": {"type": "integer", "description": "Line ID to update"},
+                    "desc": {
+                        "type": "string",
+                        "description": "Line description (HTML allowed). For a product line, extra text shown under the product label.",
+                    },
+                    "qty": {"type": "number", "description": "Quantity"},
+                    "subprice": {"type": "number", "description": "Unit price excluding tax"},
+                    "vat": {"type": "number", "description": "VAT rate in percent (e.g. 20)"},
+                    "remise_percent": {"type": "number", "description": "Line discount in percent (100 = free of charge)"},
+                    "product_id": {"type": "integer", "description": "Product or service ID to link (optional)"},
+                    "product_type": {"type": "integer", "description": "Type of line (0=Product, 1=Service)"},
+                },
+                "required": ["proposal_id", "line_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="delete_proposal_line",
+            description="Delete a line from a draft commercial proposal.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "proposal_id": {"type": "integer", "description": "Proposal ID"},
+                    "line_id": {"type": "integer", "description": "Line ID to delete"},
+                },
+                "required": ["proposal_id", "line_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="validate_proposal",
+            description="Validate a draft commercial proposal: it gets its final reference and can be sent.",
+            inputSchema={
+                "type": "object",
+                "properties": {"proposal_id": {"type": "integer", "description": "Proposal ID"}},
+                "required": ["proposal_id"],
+                "additionalProperties": False,
+            },
+        ),
         # Contact Management CRUD
         Tool(
             name="get_contacts",
@@ -1817,6 +2036,59 @@ async def handle_call_tool(name: str, arguments: dict):
 
             elif name == "delete_order":
                 result = await client.delete_order(arguments["order_id"])
+
+            # Proposal Management
+            elif name == "get_proposals":
+                limit = max(1, min(int(arguments.get("limit", 20)), INVOICE_LIST_MAX_LIMIT))
+                sort_by = arguments.get("sort_by", "date")
+                sort_order = arguments.get("sort_order", "desc")
+                if sort_by not in PROPOSAL_SORT_FIELDS:
+                    raise ValueError(f"sort_by must be one of {sorted(PROPOSAL_SORT_FIELDS)}")
+                if sort_order not in ("asc", "desc"):
+                    raise ValueError("sort_order must be 'asc' or 'desc'")
+                status = arguments.get("status")
+                if status is not None and status not in PROPOSAL_STATUS_CODES:
+                    raise ValueError(f"status must be one of {list(PROPOSAL_STATUS_CODES)}")
+                proposals = await client.get_proposals(
+                    limit=limit,
+                    customer_id=arguments.get("customer_id"),
+                    status=PROPOSAL_STATUS_CODES[status] if status is not None else None,
+                    page=max(0, int(arguments.get("page", 0))),
+                    sortfield=PROPOSAL_SORT_FIELDS[sort_by],
+                    sortorder=sort_order.upper(),
+                )
+                if arguments.get("full"):
+                    result = proposals
+                else:
+                    result = [_summarize_proposal(p) for p in proposals]
+
+            elif name == "get_proposal_by_id":
+                result = await client.get_proposal_by_id(arguments["proposal_id"])
+
+            elif name == "create_proposal":
+                result = await client.create_proposal(**arguments)
+
+            elif name == "update_proposal":
+                proposal_id = arguments.pop("proposal_id")
+                result = await client.update_proposal(proposal_id, **arguments)
+
+            elif name == "delete_proposal":
+                result = await client.delete_proposal(arguments["proposal_id"])
+
+            elif name == "add_proposal_line":
+                proposal_id = arguments.pop("proposal_id")
+                result = await client.add_proposal_line(proposal_id, **arguments)
+
+            elif name == "update_proposal_line":
+                proposal_id = arguments.pop("proposal_id")
+                line_id = arguments.pop("line_id")
+                result = await client.update_proposal_line(proposal_id, line_id, **arguments)
+
+            elif name == "delete_proposal_line":
+                result = await client.delete_proposal_line(arguments["proposal_id"], arguments["line_id"])
+
+            elif name == "validate_proposal":
+                result = await client.validate_proposal(arguments["proposal_id"])
 
             # Contact Management
             elif name == "get_contacts":

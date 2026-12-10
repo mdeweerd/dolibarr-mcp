@@ -899,6 +899,160 @@ class DolibarrClient:
         return await self.request("DELETE", f"orders/{order_id}")
 
     # ============================================================================
+    # PROPOSAL (QUOTE) MANAGEMENT
+    # ============================================================================
+
+    @staticmethod
+    def _date_to_timestamp(value: Any) -> Any:
+        """Turn a YYYY-MM-DD date into the Unix timestamp Dolibarr stores.
+
+        Noon UTC keeps the same calendar day whatever the server timezone.
+        Other values (timestamps, empty) are passed through unchanged.
+        """
+        if isinstance(value, str) and len(value) == 10:
+            try:
+                day = datetime.strptime(value, "%Y-%m-%d").replace(hour=12, tzinfo=timezone.utc)
+            except ValueError:
+                return value
+            return int(day.timestamp())
+        return value
+
+    async def get_proposals(
+        self,
+        limit: int = 20,
+        customer_id: Optional[int] = None,
+        status: Optional[int] = None,
+        page: int = 0,
+        sortfield: Optional[str] = None,
+        sortorder: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Get list of commercial proposals (quotes). ``page`` is zero-based."""
+        params: Dict[str, Any] = {"limit": limit}
+        if customer_id is not None:
+            params["thirdparty_ids"] = str(customer_id)
+        if status is not None:
+            params["sqlfilters"] = f"(t.fk_statut:=:{int(status)})"
+        if page:
+            params["page"] = page
+        if sortfield:
+            params["sortfield"] = sortfield
+        if sortorder:
+            params["sortorder"] = sortorder
+
+        try:
+            result = await self.request("GET", "proposals", params=params)
+        except DolibarrAPIError as exc:
+            # Dolibarr answers 404 when the filtered list is empty.
+            if exc.status_code == 404:
+                return []
+            raise
+        return result if isinstance(result, list) else []
+
+    async def get_proposal_by_id(self, proposal_id: int) -> Dict[str, Any]:
+        """Get a commercial proposal, lines included."""
+        return await self.request("GET", f"proposals/{proposal_id}")
+
+    def _prepare_proposal_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        aliases = {
+            "customer_id": "socid",
+            "project_id": "fk_project",
+            "validity_days": "duree_validite",
+            "payment_terms_id": "cond_reglement_id",
+            "payment_mode_id": "mode_reglement_id",
+        }
+        for alias, field in aliases.items():
+            if alias in payload and field not in payload:
+                payload[field] = payload.pop(alias)
+        if "date" in payload:
+            payload["date"] = self._date_to_timestamp(payload["date"])
+        if "delivery_date" in payload:
+            payload["delivery_date"] = self._date_to_timestamp(payload["delivery_date"])
+        return payload
+
+    async def create_proposal(
+        self,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Create a draft commercial proposal; returns its id."""
+        payload = self._prepare_proposal_payload(self._merge_payload(data, **kwargs))
+        if "date" not in payload:
+            payload["date"] = int(datetime.now(timezone.utc).timestamp())
+        for line in payload.get("lines") or []:
+            if "product_id" in line:
+                line["fk_product"] = line.pop("product_id")
+            self._map_line_vat(line)
+        payload = self._validate_payload(
+            endpoint="proposals",
+            payload=payload,
+            required_fields=["socid"],
+        )
+        result = await self.request("POST", "proposals", data=payload)
+        return self._extract_identifier(result)
+
+    async def update_proposal(
+        self,
+        proposal_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update the header of a commercial proposal.
+
+        Dolibarr recomputes the end of validity on every update from the
+        default validity period, so the current period is sent back unless a
+        new one is given.
+        """
+        payload = self._prepare_proposal_payload(self._merge_payload(data, **kwargs))
+        if "duree_validite" not in payload:
+            current = await self.request("GET", f"proposals/{proposal_id}")
+            start = current.get("date") if isinstance(current, dict) else None
+            end = current.get("fin_validite") if isinstance(current, dict) else None
+            if start is not None and end is not None:
+                try:
+                    payload["duree_validite"] = max(0, round((int(end) - int(start)) / 86400))
+                except (TypeError, ValueError):
+                    pass
+        return await self.request("PUT", f"proposals/{proposal_id}", data=payload)
+
+    async def delete_proposal(self, proposal_id: int) -> Dict[str, Any]:
+        """Delete a commercial proposal."""
+        return await self.request("DELETE", f"proposals/{proposal_id}")
+
+    async def add_proposal_line(
+        self,
+        proposal_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Add a line to a draft commercial proposal; returns the line id."""
+        payload = self._merge_payload(data, **kwargs)
+        if "product_id" in payload:
+            payload["fk_product"] = payload.pop("product_id")
+        self._map_line_vat(payload)
+        return await self.request("POST", f"proposals/{proposal_id}/line", data=payload)
+
+    async def update_proposal_line(
+        self,
+        proposal_id: int,
+        line_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update a proposal line; fields that are not given keep their values."""
+        # Unlike invoices, Dolibarr's proposal PUT keeps the fields not sent.
+        payload = self._merge_payload(data, **kwargs)
+        self._map_line_vat(payload)
+        return await self.request("PUT", f"proposals/{proposal_id}/lines/{line_id}", data=payload)
+
+    async def delete_proposal_line(self, proposal_id: int, line_id: int) -> Dict[str, Any]:
+        """Delete a line from a draft commercial proposal."""
+        return await self.request("DELETE", f"proposals/{proposal_id}/lines/{line_id}")
+
+    async def validate_proposal(self, proposal_id: int, not_trigger: int = 0) -> Dict[str, Any]:
+        """Validate a draft commercial proposal (assigns its final reference)."""
+        return await self.request("POST", f"proposals/{proposal_id}/validate", data={"notrigger": not_trigger})
+
+    # ============================================================================
     # CONTACT MANAGEMENT
     # ============================================================================
 
