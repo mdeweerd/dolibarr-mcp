@@ -89,6 +89,149 @@ class TestCRUDOperations:
             await client.create_customer(name="X", type=2, code_fournisseur="SU-MANUAL")
         assert mock_request.call_args.kwargs["data"]["code_fournisseur"] == "SU-MANUAL"
 
+    @pytest.mark.asyncio
+    async def test_update_customer_passes_idprof_fields_to_put(self, client):
+        """Dolibarr's PUT /thirdparties/{id} writes siren/siret from the idprof1/idprof2
+        properties (siren/siret keys are a silent no-op), so they must reach the payload."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"id": 1}
+            await client.update_customer(1, idprof1="123456789", idprof2="12345678900012", idprof3="4711Z")
+        call = mock_request.call_args
+        assert call.args[0] == "PUT"
+        assert call.args[1] == "thirdparties/1"
+        payload = call.kwargs["data"]
+        assert payload["idprof1"] == "123456789"
+        assert payload["idprof2"] == "12345678900012"
+        assert payload["idprof3"] == "4711Z"
+
+    @pytest.mark.asyncio
+    async def test_get_customers_without_filter_sends_no_sqlfilters(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_customers(limit=50, page=2)
+        params = mock_request.call_args.kwargs["params"]
+        assert params["limit"] == 50
+        assert "sqlfilters" not in params
+
+    @pytest.mark.asyncio
+    async def test_get_customers_filters_on_client_type(self, client):
+        """client=N must translate to sqlfilters (t.client:=:N) on GET /thirdparties."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [{"id": 7, "client": 2}]
+            rows = await client.get_customers(client=2)
+        assert mock_request.call_args.args[1] == "thirdparties"
+        assert mock_request.call_args.kwargs["params"]["sqlfilters"] == "(t.client:=:2)"
+        assert rows == [{"id": 7, "client": 2}]
+
+    @pytest.mark.asyncio
+    async def test_get_customers_idprof2_empty_filter(self, client):
+        """idprof2_empty=True keeps rows whose SIRET (t.idprof2) is NULL or ''."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_customers(idprof2_empty=True)
+        sqlfilters = mock_request.call_args.kwargs["params"]["sqlfilters"]
+        assert "(t.idprof2:is:null)" in sqlfilters
+        assert "(t.idprof2:='')" in sqlfilters
+
+    @pytest.mark.asyncio
+    async def test_get_customers_combines_client_and_idprof2_empty(self, client):
+        """client and idprof2_empty filters are ANDed in one sqlfilters parameter."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_customers(client=0, idprof2_empty=True)
+        sqlfilters = mock_request.call_args.kwargs["params"]["sqlfilters"]
+        assert sqlfilters == "(t.client:=:0) AND ((t.idprof2:is:null) OR (t.idprof2:=''))"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "sort_by, sort_order, field, order",
+        [
+            ("id", "asc", "t.rowid", "ASC"),
+            ("id", "desc", "t.rowid", "DESC"),
+            ("name", None, "t.nom", "ASC"),
+            ("client", "desc", "t.client", "DESC"),
+        ],
+    )
+    async def test_get_customers_sort_params(self, client, sort_by, sort_order, field, order):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_customers(sort_by=sort_by, sort_order=sort_order)
+        params = mock_request.call_args.kwargs["params"]
+        assert params["sortfield"] == field
+        assert params["sortorder"] == order
+
+    @pytest.mark.asyncio
+    async def test_get_customers_rejects_unknown_sort_by(self, client):
+        with pytest.raises(ValueError, match="sort_by"):
+            await client.get_customers(sort_by="rowid; DROP TABLE llx_societe")  # must never reach the API
+
+    @pytest.mark.asyncio
+    async def test_get_customers_fields_projection(self, client):
+        """fields projects each row locally onto the allowlist; extra keys are dropped."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [
+                {"id": 1, "name": "ACME", "address": "1 rue de la Paix", "idprof2": "12345678900012", "internal_note": "x"}
+            ]
+            rows = await client.get_customers(fields=["id", "name", "idprof2"])
+        assert rows == [{"id": 1, "name": "ACME", "idprof2": "12345678900012"}]
+
+    @pytest.mark.asyncio
+    async def test_get_customers_rejects_unknown_field(self, client):
+        with pytest.raises(ValueError, match="Unknown fields"):
+            await client.get_customers(fields=["id", "password"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "method, kwargs, endpoint",
+        [
+            ("get_orders", {"ref": "CO26"}, "orders"),
+            ("get_projects", {"ref": "PJ26"}, "projects"),
+            ("get_interventions", {"ref": "FI26"}, "interventions"),
+        ],
+    )
+    async def test_list_tools_filter_on_ref_prefix(self, client, method, kwargs, endpoint):
+        """ref='X' must translate to sqlfilters (t.ref:like:'X%') on the list endpoint."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await getattr(client, method)(**kwargs)
+        assert mock_request.call_args.args[1] == endpoint
+        assert mock_request.call_args.kwargs["params"]["sqlfilters"] == "(t.ref:like:'" + kwargs["ref"] + "%')"
+
+    @pytest.mark.asyncio
+    async def test_list_tools_without_ref_send_no_sqlfilters(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_orders()
+            await client.get_projects()
+            await client.get_interventions()
+        for call in mock_request.call_args_list:
+            assert "sqlfilters" not in call.kwargs["params"]
+
+    @pytest.mark.asyncio
+    async def test_get_documents_filters_on_filename(self, client):
+        """filename_contains filters the listed files locally (case-insensitive)."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [
+                {"name": "FA2601-0001.pdf", "fullname": "/srv/documents/facture/FA2601-0001/FA2601-0001.pdf"},
+                {"name": "factur-x.xml", "fullname": "/srv/documents/facture/FA2601-0001/factur-x.xml"},
+            ]
+            rows = await client.get_documents("invoice", ref="FA2601-0001", filename_contains="FACTUR-X")
+        assert mock_request.call_args.kwargs["params"]["ref"] == "FA2601-0001"
+        assert [r["name"] for r in rows] == ["factur-x.xml"]
+
+    @pytest.mark.asyncio
+    async def test_update_customer_passes_client_type_to_put(self, client):
+        """The thirdparty type is llx_societe.client (0=Other, 1=Customer, 2=Prospect,
+        3=Customer+Prospect); 'client' must reach the PUT payload unmodified (unlike
+        'type', which update_customer maps to the customer/supplier flags)."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"id": 1}
+            await client.update_customer(1, client=2)
+        call = mock_request.call_args
+        assert call.args[0] == "PUT"
+        assert call.args[1] == "thirdparties/1"
+        assert call.kwargs["data"] == {"client": 2}
+
     # Product CRUD Tests
 
     @pytest.mark.asyncio
