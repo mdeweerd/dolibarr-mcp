@@ -88,3 +88,15 @@ logs/
 *.bak
 *.swp
 *~
+
+# Local-only files — not committed
+/AGENTS.md
+/.ignore
+*.ignore
+
+# Trail-hq working directories
+/.trail/
+.trail
+
+# Local planning-doc backups — regenerable, not committed
+backups/
