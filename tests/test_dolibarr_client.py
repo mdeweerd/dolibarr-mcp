@@ -308,7 +308,7 @@ class TestDolibarrErrorTransmission:
         mock_request.return_value.__aenter__.return_value = mock_response
 
     @pytest.mark.asyncio
-    @patch('aiohttp.ClientSession.request')
+    @patch("aiohttp.ClientSession.request")
     async def test_400_preserves_dolibarr_error_body_verbatim(self, mock_request):
         """Rules 1 & 6: error.code / error.message and the exact received text are returned as-is."""
         body = '{"error": {"code": 400, "message": "datepaye field missing"}}'
@@ -332,7 +332,7 @@ class TestDolibarrErrorTransmission:
         assert err.response_data["dolibarr_raw_response"] == body
 
     @pytest.mark.asyncio
-    @patch('aiohttp.ClientSession.request')
+    @patch("aiohttp.ClientSession.request")
     async def test_400_field_missing_fills_missing_fields_from_real_message(self, mock_request):
         """Rules 3 & 5: 'X field missing' names the missing field, relayed without interpretation."""
         self._mock_400(mock_request, '{"error": {"code": 400, "message": "chid field missing"}}')
@@ -349,7 +349,7 @@ class TestDolibarrErrorTransmission:
         assert exc_info.value.response_data["message"] == "chid field missing"
 
     @pytest.mark.asyncio
-    @patch('aiohttp.ClientSession.request')
+    @patch("aiohttp.ClientSession.request")
     async def test_400_amounts_must_be_keyed_by_salary_id(self, mock_request):
         """Rules 4 & 5: 'amounts must be keyed by the salary id N' is relayed and parsed."""
         self._mock_400(
@@ -371,7 +371,7 @@ class TestDolibarrErrorTransmission:
         assert "salary id 106" in err["dolibarr_raw_response"]
 
     @pytest.mark.asyncio
-    @patch('aiohttp.ClientSession.request')
+    @patch("aiohttp.ClientSession.request")
     async def test_400_payment_error_markers_are_parsed(self, mock_request):
         """Rule 5: 'Payment error' / 'Add payment to bank error' markers fill invalid_fields."""
         self._mock_400(
@@ -392,7 +392,7 @@ class TestDolibarrErrorTransmission:
         assert "bank_payment" in fields
 
     @pytest.mark.asyncio
-    @patch('aiohttp.ClientSession.request')
+    @patch("aiohttp.ClientSession.request")
     async def test_request_body_is_transmitted_identically(self, mock_request):
         """Rule 2: the JSON body (incl. nested objects like amounts keyed by id) is sent intact."""
         mock_response = AsyncMock()
@@ -495,7 +495,7 @@ class TestPayVat:
         client.request.assert_not_called()
 
     @pytest.mark.asyncio
-    @patch('aiohttp.ClientSession.request')
+    @patch("aiohttp.ClientSession.request")
     async def test_pay_vat_relays_dolibarr_400_verbatim(self, mock_request):
         """A Dolibarr 400 ('accountid field missing') is relayed raw, never masked."""
         body = '{"error": {"code": 400, "message": "Bad Request: accountid field missing"}}'
@@ -522,7 +522,7 @@ class TestPayVat:
         assert err.response_data["dolibarr_raw_response"] == body
 
     @pytest.mark.asyncio
-    @patch('aiohttp.ClientSession.request')
+    @patch("aiohttp.ClientSession.request")
     async def test_pay_vat_on_dolibarr_24_returns_verbatim_404(self, mock_request):
         """On Dolibarr 24 (no /vatpayments route) the 404 is relayed verbatim."""
         body = '{"error": {"code": 404, "message": "Not found"}}'
