@@ -219,7 +219,9 @@ async def test_add_read_correct_delete_task_time_and_project_total():
             assert int(spent["total_duration"]) == 5400 + 900, spent
             assert len(spent["entries"]) == 2, spent
             for entry in spent["entries"]:
-                assert set(entry.keys()) == TIMESPENT_KEYS, entry
+                # Dolibarr 24.x adds extra keys (e.g. fk_product) to the timespent
+                # response: assert the clean names are present, not an exact set.
+                assert TIMESPENT_KEYS <= set(entry.keys()), entry
                 assert entry["duration"] in (5400, 900), entry
                 assert int(entry["fk_user"]) == 1, entry
             first = next(e for e in spent["entries"] if e["duration"] == 5400)

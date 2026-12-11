@@ -46,6 +46,11 @@ sed '1{/enable the sandbox mode/d;}' "${dump}" | "${mysql[@]}" "${DB_NAME}"
 # dumped on, and a stricter one makes the generation fail on a file it
 # cannot read back.
 "${mysql[@]}" "${DB_NAME}" -e "UPDATE llx_const SET value = '0666' WHERE name = 'MAIN_UMASK';"
+# The demo dump ships a BLOCKEDLOG_HMAC_KEY encrypted with its original
+# instance_unique_id, which cannot be decoded under the CI instance id:
+# every BILL_VALIDATE trigger then fails and POST /invoices/{id}/validate
+# answers an empty 500. Disable the BlockedLog module on the test instance.
+"${mysql[@]}" "${DB_NAME}" -e "UPDATE llx_const SET value = '0' WHERE name = 'MAIN_MODULE_BLOCKEDLOG';"
 # Some demo databases declare extrafields mandatory in NOT NULL columns:
 # every update of an object is then refused for a field unrelated to the
 # tests. A plain instance has none, so they stop being mandatory here.
