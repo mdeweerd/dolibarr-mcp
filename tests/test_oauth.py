@@ -99,11 +99,23 @@ def test_issuer_not_derived_from_placeholder_url():
     assert not cfg.oauth_enabled
 
 
-def test_legacy_token_fallback_when_no_issuer():
-    cfg = _cfg(dolibarr_url="https://your-dolibarr-instance.com/api/index.php", mcp_http_token="s3cret")  # nosec B106
-    assert cfg.effective_auth_mode == "token"
+def test_no_silent_fallback_to_token_when_issuer_underivable():
+    # PR #30 review: the oauth->token fallback in effective_auth_mode is removed.
+    cfg = _cfg(dolibarr_url="https://your-dolibarr-instance.com/api/index.php")
+    assert cfg.effective_auth_mode == "oauth"
     assert not cfg.oauth_enabled
-    assert cfg.http_auth_active
+    assert not cfg.http_auth_active
+
+
+def test_config_rejects_oauth_mode_with_http_token():
+    # DECIDED (PR #30 review): MCP_AUTH_MODE=oauth and MCP_HTTP_TOKEN are mutually exclusive.
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _cfg(mcp_http_token="s3cret")  # nosec B106  # mcp_auth_mode defaults to oauth
+
+
+def test_config_rejects_token_mode_without_http_token():
+    with pytest.raises(ValueError, match="MCP_HTTP_TOKEN"):
+        _cfg(mcp_auth_mode="token", mcp_http_token="")
 
 
 def test_explicit_issuer_wins():
@@ -282,7 +294,7 @@ def test_http_app_uses_oauth_by_default(patched_jwks):
 
 
 def test_protected_resource_metadata_is_public(patched_jwks):
-    app = srv._build_http_app(_DummySessionManager(), _cfg())
+    app = srv._build_http_app(_DummySessionManager(), _cfg(oauth_audience="dolibarr-mcp"))
     with TestClient(app) as client:
         r = client.get("/.well-known/oauth-protected-resource")
         assert r.status_code == 200
@@ -310,10 +322,24 @@ def test_legacy_token_mode_still_works():
 
 @pytest.mark.asyncio
 async def test_refuses_public_bind_without_any_auth():
-    with pytest.raises(RuntimeError):
-        await srv._run_http_server(_cfg(mcp_auth_mode="token", mcp_http_host="0.0.0.0", mcp_http_token=""))  # nosec B106
+    # token mode without MCP_HTTP_TOKEN is a configuration error (fail fast)
+    with pytest.raises(ValueError, match="MCP_HTTP_TOKEN"):
+        _cfg(mcp_auth_mode="token", mcp_http_host="0.0.0.0", mcp_http_token="")
+    # oauth mode with no derivable issuer no longer falls back to a token
     with pytest.raises(RuntimeError):
         await srv._run_http_server(_cfg(dolibarr_url="https://your-dolibarr-instance.com/api/index.php", mcp_http_host="0.0.0.0"))
+
+
+@pytest.mark.asyncio
+async def test_public_bind_with_oauth_requires_audience(patched_jwks):
+    # PR #30 review: OAUTH_AUDIENCE is mandatory in OAuth mode (no audience check by default).
+    with pytest.raises(RuntimeError, match="OAUTH_AUDIENCE"):
+        await srv._run_http_server(_cfg(mcp_http_host="0.0.0.0"))
+
+
+def test_http_app_requires_audience_in_oauth_mode(patched_jwks):
+    with pytest.raises(RuntimeError, match="OAUTH_AUDIENCE"):
+        srv._build_http_app(_DummySessionManager(), _cfg())
 
 
 @pytest.mark.asyncio
@@ -325,7 +351,7 @@ async def test_public_bind_allowed_with_oauth():
 
 
 def test_middleware_passes_options_and_wellknown(patched_jwks):
-    app = srv._build_http_app(_DummySessionManager(), _cfg())
+    app = srv._build_http_app(_DummySessionManager(), _cfg(oauth_audience="dolibarr-mcp"))
     with TestClient(app) as client:
         # OPTIONS passes the auth middleware (no 401); without CORS configured the
         # router itself answers 405, which is fine.
@@ -381,7 +407,7 @@ async def test_resolve_dolibarr_api_key(monkeypatch):
     cache: dict[int, str] = {}
     key = await oauth.resolve_dolibarr_api_key("https://erp.example.com/api/index.php", "bootstrap-key", 42, cache)
     assert key == "user-key-123"
-    assert cache == {42: "user-key-123"}
+    assert cache[42][0] == "user-key-123"
     # Cached: second call does not hit the network again.
     cached = await oauth.resolve_dolibarr_api_key("https://erp.example.com/api/index.php", "bootstrap-key", 42, cache)
     assert cached == "user-key-123"
@@ -422,7 +448,7 @@ async def test_fetch_userinfo_api_key(monkeypatch):
     cache: dict[str, str] = {}
     key = await oauth.fetch_userinfo_api_key("https://smartauth.example.com/oauth/userinfo", "tok-abc", "usr:42", cache)
     assert key == "userinfo-key-456"
-    assert cache == {"usr:42": "userinfo-key-456"}
+    assert cache["usr:42"][0] == "userinfo-key-456"
     # Cached: second call does not hit the network again.
     cached = await oauth.fetch_userinfo_api_key("https://smartauth.example.com/oauth/userinfo", "tok-abc", "usr:42", cache)
     assert cached == "userinfo-key-456"
@@ -517,3 +543,79 @@ async def test_handle_call_tool_uses_oauth_api_key(monkeypatch):
         current_oauth_api_key.reset(ctx)
     assert captured["api_key"] == "user-key-xyz"
     assert result  # tool executed (success path returns a list of results)
+
+
+# --- PR #30 review: fail-closed, cache TTL, renew on API failure ------------
+
+
+def _middleware_app(rsa_key, resolver, **mw_kwargs):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+
+    from dolibarr_mcp.oauth import OAuthAuthMiddleware
+
+    async def fetcher():
+        return _jwks(rsa_key.public_key())
+
+    validator = SmartAuthTokenValidator(issuer=ISSUER, jwks_fetcher=fetcher, audience="dolibarr-mcp")
+    reached = {}
+
+    class EP:
+        async def __call__(self, scope, receive, send):
+            from starlette.responses import PlainTextResponse
+
+            reached["hit"] = True
+            await PlainTextResponse("ok")(scope, receive, send)
+
+    app = Starlette(routes=[Route("/{path:path}", EP(), methods=["POST"])])
+    app = OAuthAuthMiddleware(app, validator=validator, api_key_resolver=resolver, **mw_kwargs)
+    return app, reached
+
+
+def test_middleware_fails_closed_when_per_user_key_unresolvable(patched_jwks):
+    # PR #30 review item 1: never forward with the server key when the
+    # per-user key cannot be resolved - reject 401/403 instead.
+    async def resolver(claims, token):
+        return None
+
+    app, reached = _middleware_app(patched_jwks, resolver)
+    token = _sign(patched_jwks, _claims())
+    with TestClient(app) as client:
+        r = client.post("/mcp", headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code in (401, 403)
+    assert not reached.get("hit")
+
+
+def test_middleware_server_key_fallback_only_when_opted_in(patched_jwks):
+    # The DOLIBARR_API_KEY fallback stays available only behind an explicit
+    # opt-in flag (OAUTH_ALLOW_SERVER_KEY_FALLBACK=true).
+    async def resolver(claims, token):
+        return None
+
+    app, reached = _middleware_app(patched_jwks, resolver, allow_server_key_fallback=True)
+    token = _sign(patched_jwks, _claims())
+    with TestClient(app) as client:
+        r = client.post("/mcp", headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code == 200
+    assert reached.get("hit")
+
+
+@pytest.mark.asyncio
+async def test_api_key_cache_entry_expires_after_ttl(monkeypatch):
+    # PR #30 review item 4: the per-user API key cache must have a TTL.
+    monkeypatch.setattr(oauth.aiohttp, "ClientSession", _StubUserinfoSession)
+    cache: dict = {"usr:42": ("stale-key", time.time() - 9999)}
+    key = await oauth.fetch_userinfo_api_key(
+        "https://smartauth.example.com/oauth/userinfo", "tok-abc", "usr:42", cache, cache_ttl_seconds=300
+    )
+    assert key == "userinfo-key-456"  # re-fetched instead of serving the stale entry
+    assert cache["usr:42"][0] == "userinfo-key-456"
+
+
+def test_invalidate_cached_api_key():
+    # PR #30 review item 4: a 401/403 from Dolibarr drops the cached key so it
+    # is re-resolved (renew on API failure).
+    cache: dict = {"usr:42": ("user-key", time.time()), 42: ("user-key", time.time())}
+    oauth.invalidate_cached_api_key(cache, "usr:42")
+    oauth.invalidate_cached_api_key(cache, 42)
+    assert not cache
