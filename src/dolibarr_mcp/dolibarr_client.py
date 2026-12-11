@@ -5,7 +5,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -283,6 +283,7 @@ class DolibarrClient:
         """Make HTTP request to Dolibarr API."""
         if not self.session:
             await self.start_session()
+        session = cast(ClientSession, self.session)
 
         url = self._build_url(endpoint)
 
@@ -300,14 +301,14 @@ class DolibarrClient:
                         self._mask_api_key(),
                     )
 
-                kwargs = {
+                kwargs: Dict[str, Any] = {
                     "params": params or {},
                 }
 
                 if data and method.upper() in ["POST", "PUT"]:
                     kwargs["json"] = data
 
-                async with self.session.request(method, url, **kwargs) as response:
+                async with session.request(method, url, **kwargs) as response:
                     response_text = await response.text()
 
                     # Log response for debugging without leaking secrets
@@ -385,7 +386,7 @@ class DolibarrClient:
                         alt_url = f"{self.base_url}/setup/modules"
                         self.logger.debug("Status failed, trying alternative: %s", alt_url)
 
-                        async with self.session.get(alt_url) as response:
+                        async with session.get(alt_url) as response:
                             if response.status == 200:
                                 return {"success": 1, "dolibarr_version": "API Available", "api_version": "1.0"}
                     except Exception as alt_exc:  # pylint: disable=broad-except
@@ -1507,7 +1508,7 @@ class DolibarrClient:
 
     async def get_orders(self, limit: int = 100, status: Optional[str] = None) -> List[Dict[str, Any]]:
         """Get list of orders."""
-        params = {"limit": limit}
+        params: Dict[str, Any] = {"limit": limit}
         if status:
             params["status"] = status
 
