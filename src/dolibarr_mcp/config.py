@@ -5,7 +5,7 @@ import sys
 from typing import List
 
 from dotenv import load_dotenv
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Load environment variables from .env file
@@ -111,6 +111,20 @@ class Config(BaseSettings):
     oauth_jwks_cache_seconds: int = Field(
         description="How long the fetched JWKS is cached before being refreshed",
         default=300,
+    )
+
+    oauth_api_key_cache_ttl_seconds: int = Field(
+        description="TTL (seconds) of the cached per-user DOLIBARR_API_KEY resolved after OAuth validation",
+        default=300,
+    )
+
+    oauth_allow_server_key_fallback: bool = Field(
+        description=(
+            "Allow tool calls to fall back to the configured DOLIBARR_API_KEY when the "
+            "OAuth-authenticated user's own key cannot be resolved. Default false: the "
+            "request is rejected 403 instead (fail closed)."
+        ),
+        default=False,
     )
 
     oauth_leeway_seconds: int = Field(
@@ -298,16 +312,26 @@ class Config(BaseSettings):
         """Parsed list of scopes required on access tokens."""
         return [s.strip() for s in str(self.oauth_required_scopes).replace(",", " ").split() if s.strip()]
 
+    @model_validator(mode="after")
+    def validate_auth_mode_exclusivity(self) -> "Config":
+        """The two HTTP auth modes are mutually exclusive; fail fast on ambiguity.
+
+        Setting MCP_AUTH_MODE=oauth together with MCP_HTTP_TOKEN is rejected, and
+        MCP_AUTH_MODE=token without MCP_HTTP_TOKEN is rejected. There is no silent
+        fallback between modes in either direction.
+        """
+        if self.mcp_auth_mode == "oauth" and self.mcp_http_token:
+            raise ValueError(
+                "MCP_AUTH_MODE=oauth and MCP_HTTP_TOKEN are mutually exclusive: "
+                "unset MCP_HTTP_TOKEN to use OAuth2 (SmartAuth), or set MCP_AUTH_MODE=token."
+            )
+        if self.mcp_auth_mode == "token" and not self.mcp_http_token:
+            raise ValueError("MCP_AUTH_MODE=token requires MCP_HTTP_TOKEN to be set.")
+        return self
+
     @property
     def effective_auth_mode(self) -> str:
-        """Auth mode actually applied.
-
-        Falls back to the legacy static token when OAuth is requested but no
-        issuer can be derived and MCP_HTTP_TOKEN is set (keeps existing
-        token-only deployments working).
-        """
-        if self.mcp_auth_mode == "oauth" and not self.effective_oauth_issuer and self.mcp_http_token:
-            return "token"
+        """Auth mode actually applied. Modes are exclusive: no silent fallback."""
         return self.mcp_auth_mode
 
     @property

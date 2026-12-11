@@ -24,13 +24,18 @@ services:
       # Authentication (default): OAuth2 access tokens issued by the SmartAuth module
       # on the Dolibarr instance, validated against the issuer JWKS. Every HTTP request
       # must send "Authorization: Bearer <access_token>".
+      # Modes are mutually exclusive: MCP_AUTH_MODE=oauth + MCP_HTTP_TOKEN, or
+      # MCP_AUTH_MODE=token without MCP_HTTP_TOKEN, fail at startup.
       MCP_AUTH_MODE: ${MCP_AUTH_MODE:-oauth}
       OAUTH_ISSUER: ${OAUTH_ISSUER:-}
       OAUTH_JWKS_URI: ${OAUTH_JWKS_URI:-}
-      OAUTH_AUDIENCE: ${OAUTH_AUDIENCE:-}
+      # MANDATORY in OAuth mode (the server refuses to start without it).
+      OAUTH_AUDIENCE: ${OAUTH_AUDIENCE:?OAUTH_AUDIENCE is required in OAuth mode (MCP_AUTH_MODE=oauth)}
       OAUTH_REQUIRED_SCOPES: ${OAUTH_REQUIRED_SCOPES:-}
-      # Legacy static bearer, used with MCP_AUTH_MODE=token (or as fallback when no
-      # OAuth issuer can be derived). Generate with: openssl rand -hex 32
+      OAUTH_API_KEY_CACHE_TTL_SECONDS: ${OAUTH_API_KEY_CACHE_TTL_SECONDS:-300}
+      OAUTH_ALLOW_SERVER_KEY_FALLBACK: ${OAUTH_ALLOW_SERVER_KEY_FALLBACK:-false}
+      # Legacy static bearer, only with MCP_AUTH_MODE=token (mandatory there when
+      # MCP_HTTP_HOST is not loopback). Generate with: openssl rand -hex 32
       MCP_HTTP_TOKEN: ${MCP_HTTP_TOKEN:-}
       MCP_CORS_ORIGINS: ${MCP_CORS_ORIGINS:-}
 

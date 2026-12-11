@@ -116,9 +116,10 @@ def test_cors_allowlist():
 
 @pytest.mark.asyncio
 async def test_refuses_public_bind_without_token():
-    # Token mode without a token on a public bind must be refused.
-    with pytest.raises(RuntimeError):
-        await srv._run_http_server(_cfg(mcp_auth_mode="token", mcp_http_host="0.0.0.0", mcp_http_token=""))  # nosec B106
-    # Same when no OAuth issuer can be derived either (placeholder URL).
+    # Token mode without a token is a configuration error (fail fast).
+    with pytest.raises(ValueError, match="MCP_HTTP_TOKEN"):
+        _cfg(mcp_auth_mode="token", mcp_http_host="0.0.0.0", mcp_http_token="")  # nosec B106
+    # Same when no OAuth issuer can be derived either (placeholder URL): no silent
+    # fallback to a static token.
     with pytest.raises(RuntimeError):
         await srv._run_http_server(_cfg(dolibarr_url="https://your-dolibarr-instance.com/api/index.php", mcp_http_host="0.0.0.0"))

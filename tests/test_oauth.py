@@ -115,7 +115,7 @@ def test_config_rejects_oauth_mode_with_http_token():
 
 def test_config_rejects_token_mode_without_http_token():
     with pytest.raises(ValueError, match="MCP_HTTP_TOKEN"):
-        _cfg(mcp_auth_mode="token", mcp_http_token="")
+        _cfg(mcp_auth_mode="token", mcp_http_token="")  # nosec B106
 
 
 def test_explicit_issuer_wins():
@@ -282,7 +282,9 @@ def patched_jwks(monkeypatch, rsa_key):
 
 def test_http_app_uses_oauth_by_default(patched_jwks):
     key = patched_jwks
-    app = srv._build_http_app(_DummySessionManager(), _cfg(oauth_audience="dolibarr-mcp"))
+    # Server-key fallback opted in: the per-user key cannot be resolved in this
+    # test (no userinfo/bootstrap reachable), so forwarding needs the opt-in.
+    app = srv._build_http_app(_DummySessionManager(), _cfg(oauth_audience="dolibarr-mcp", oauth_allow_server_key_fallback=True))
     token = _sign(key, _claims())
     with TestClient(app) as client:
         assert client.post("/mcp").status_code == 401
@@ -305,7 +307,9 @@ def test_protected_resource_metadata_is_public(patched_jwks):
 
 
 def test_protected_resource_metadata_uses_public_url(patched_jwks):
-    app = srv._build_http_app(_DummySessionManager(), _cfg(mcp_public_url="https://mcp.example.com"))
+    app = srv._build_http_app(
+        _DummySessionManager(), _cfg(mcp_public_url="https://mcp.example.com", oauth_audience="dolibarr-mcp")
+    )
     with TestClient(app) as client:
         r = client.get("/.well-known/oauth-protected-resource")
         assert r.status_code == 200
@@ -324,7 +328,7 @@ def test_legacy_token_mode_still_works():
 async def test_refuses_public_bind_without_any_auth():
     # token mode without MCP_HTTP_TOKEN is a configuration error (fail fast)
     with pytest.raises(ValueError, match="MCP_HTTP_TOKEN"):
-        _cfg(mcp_auth_mode="token", mcp_http_host="0.0.0.0", mcp_http_token="")
+        _cfg(mcp_auth_mode="token", mcp_http_host="0.0.0.0", mcp_http_token="")  # nosec B106
     # oauth mode with no derivable issuer no longer falls back to a token
     with pytest.raises(RuntimeError):
         await srv._run_http_server(_cfg(dolibarr_url="https://your-dolibarr-instance.com/api/index.php", mcp_http_host="0.0.0.0"))
@@ -604,7 +608,7 @@ def test_middleware_server_key_fallback_only_when_opted_in(patched_jwks):
 async def test_api_key_cache_entry_expires_after_ttl(monkeypatch):
     # PR #30 review item 4: the per-user API key cache must have a TTL.
     monkeypatch.setattr(oauth.aiohttp, "ClientSession", _StubUserinfoSession)
-    cache: dict = {"usr:42": ("stale-key", time.time() - 9999)}
+    cache: dict = {"usr:42": ("stale-key", time.monotonic() - 9999)}
     key = await oauth.fetch_userinfo_api_key(
         "https://smartauth.example.com/oauth/userinfo", "tok-abc", "usr:42", cache, cache_ttl_seconds=300
     )

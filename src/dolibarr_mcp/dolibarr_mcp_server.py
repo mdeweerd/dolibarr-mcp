@@ -38,13 +38,16 @@ from starlette.types import Receive, Scope, Send
 
 # Import our Dolibarr components
 from . import __version__
+from . import oauth as oauth_module
 from .config import Config
 from .dolibarr_client import DolibarrAPIError, DolibarrClient
 from .oauth import (
     OAuthAuthMiddleware,
     SmartAuthTokenValidator,
     current_oauth_api_key,
+    current_oauth_cache_key,
     fetch_userinfo_api_key,
+    invalidate_cached_api_key,
     resolve_dolibarr_api_key,
     subject_user_id,
 )
@@ -3710,6 +3713,10 @@ async def handle_call_tool(name: str, arguments: dict):
         return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
     except DolibarrAPIError as e:
+        # Renew on API failure: a 401/403 means the cached per-user key was
+        # revoked/rotated - drop it so the next request re-resolves it.
+        if e.status_code in (401, 403) and current_oauth_api_key.get():
+            invalidate_cached_api_key(oauth_module.active_api_key_cache, current_oauth_cache_key.get())
         error_payload = e.response_data or {
             "error": "Dolibarr API Error",
             "status": e.status_code or 500,
@@ -3838,17 +3845,22 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
     token_validator: SmartAuthTokenValidator | None = None
     api_key_resolver = None
     if config.oauth_enabled:
+        if not config.oauth_audience:
+            raise RuntimeError(
+                "OAUTH_AUDIENCE is required in OAuth mode (MCP_AUTH_MODE=oauth): without it, "
+                "tokens issued for another OAuth client would be accepted."
+            )
         token_validator = SmartAuthTokenValidator(
             issuer=config.effective_oauth_issuer,
             jwks_uri=config.effective_oauth_jwks_uri,
-            audience=config.oauth_audience or None,
+            audience=config.oauth_audience,
             required_scopes=config.oauth_required_scope_list,
             leeway_seconds=config.oauth_leeway_seconds,
             jwks_cache_seconds=config.oauth_jwks_cache_seconds,
         )
         # After OAuth validation, resolve the authenticated user's own
         # DOLIBARR_API_KEY so API calls run with that user's rights.
-        api_key_cache: dict[int, str] = {}
+        api_key_cache = oauth_module.active_api_key_cache
 
         userinfo_url = f"{config.effective_oauth_issuer}/oauth/userinfo"
 
@@ -3857,13 +3869,22 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
             # "dolibarr_api"): no bootstrap key needed. Fall back to resolving
             # llx_user.api_key through the Dolibarr API with the bootstrap key.
             sub = str(claims.get("sub", ""))
-            key = await fetch_userinfo_api_key(userinfo_url, token, sub, api_key_cache)
+            key = await fetch_userinfo_api_key(
+                userinfo_url, token, sub, api_key_cache, cache_ttl_seconds=config.oauth_api_key_cache_ttl_seconds
+            )
             if key:
                 return key
             user_id = subject_user_id(claims)
             if user_id is None:
                 return None
-            return await resolve_dolibarr_api_key(config.dolibarr_url, config.dolibarr_api_key, user_id, api_key_cache)
+            return await resolve_dolibarr_api_key(
+                config.dolibarr_url,
+                config.dolibarr_api_key,
+                user_id,
+                api_key_cache,
+                cache_ttl_seconds=config.oauth_api_key_cache_ttl_seconds,
+                cache_key=sub,
+            )
 
         api_key_resolver = resolve_user_api_key
 
@@ -3912,7 +3933,14 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
     if token_validator is not None:
         # OAuth2 (SmartAuth) is the default authentication for the HTTP listener.
         # Added after CORS so preflight requests are answered before auth.
-        middleware.append(Middleware(OAuthAuthMiddleware, validator=token_validator, api_key_resolver=api_key_resolver))
+        middleware.append(
+            Middleware(
+                OAuthAuthMiddleware,
+                validator=token_validator,
+                api_key_resolver=api_key_resolver,
+                allow_server_key_fallback=config.oauth_allow_server_key_fallback,
+            )
+        )
     elif config.mcp_http_token:
         # Legacy static bearer token (MCP_AUTH_MODE=token).
         # Added after CORS so preflight requests are answered before auth.

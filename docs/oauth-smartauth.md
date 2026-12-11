@@ -46,16 +46,20 @@ MCP_PUBLIC_URL=https://mcp.example.com
 
 Key variables (see [configuration.md](configuration.md) for the full list):
 
-| Variable                | Role                                                                                                         |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `DOLIBARR_URL`          | Dolibarr REST API endpoint used for tool calls (`DOLAPIKEY`).                                                |
-| `OAUTH_ISSUER`          | SmartAuth issuer; validates `iss` and locates the JWKS.                                                      |
-| `OAUTH_AUDIENCE`        | Expected `aud` claim (the OAuth client_id); empty = no audience check. With several clients, leave it empty. |
-| `OAUTH_REQUIRED_SCOPES` | Scopes required on access tokens; also advertised as `scopes_supported` in the resource metadata.            |
-| `MCP_PUBLIC_URL`        | Public URL of this server as clients reach it; published as the RFC 9728 `resource`.                         |
+| Variable                | Role                                                                                               |
+| ----------------------- | -------------------------------------------------------------------------------------------------- |
+| `DOLIBARR_URL`          | Dolibarr REST API endpoint used for tool calls (`DOLAPIKEY`).                                      |
+| `OAUTH_ISSUER`          | SmartAuth issuer; validates `iss` and locates the JWKS.                                            |
+| `OAUTH_AUDIENCE`        | Expected `aud` claim (the OAuth client_id). **Mandatory in OAuth mode**: startup fails without it. |
+| `OAUTH_REQUIRED_SCOPES` | Scopes required on access tokens; also advertised as `scopes_supported` in the resource metadata.  |
+| `MCP_PUBLIC_URL`        | Public URL of this server as clients reach it; published as the RFC 9728 `resource`.               |
 
-`DOLIBARR_API_KEY` is optional in oauth mode (bootstrap/fallback only): without it, every OAuth user must
-carry an API key on their Dolibarr user card.
+`DOLIBARR_API_KEY` is the bootstrap key in oauth mode: it is only used to resolve each user's own
+`llx_user.api_key` (`GET /users/{id}`). When a user's key cannot be resolved the request is rejected with
+403 (fail closed); set `OAUTH_ALLOW_SERVER_KEY_FALLBACK=true` to let tool calls fall back to the
+bootstrap key instead. Without `DOLIBARR_API_KEY`, every OAuth user must carry an API key on their
+Dolibarr user card (exposed via the `dolibarr_api` scope userinfo claim). Cached per-user keys expire
+after `OAUTH_API_KEY_CACHE_TTL_SECONDS` (default 300) and are dropped on a 401/403 from Dolibarr.
 
 `OAUTH_REQUIRED_SCOPES=openid dolibarr_api` (verified with LM Studio) is the recommended setting when the
 installed SmartAuth exposes the `dolibarr_api` scope: it is advertised as `scopes_supported`, so
@@ -64,19 +68,19 @@ per-user delegation via the userinfo claim. Caveat: the list is also enforced on
 machine-to-machine tokens issued without these scopes are rejected — leave the variable empty while using
 scope-less `client_credentials` clients.
 
-`OAUTH_REQUIRED_SCOPES=openid dolibarr_api` (verified with LM Studio) is the recommended setting when
-the installed SmartAuth exposes the `dolibarr_api` scope: it is advertised as `scopes_supported`, so
+`OAUTH_REQUIRED_SCOPES=openid dolibarr_api` (verified with LM Studio) is the recommended setting when the
+installed SmartAuth exposes the `dolibarr_api` scope: it is advertised as `scopes_supported`, so
 interactive clients request both scopes, and the token then carries `dolibarr_api` which enables the
-per-user delegation via the userinfo claim. Caveat: the list is also enforced on every access token,
-so machine-to-machine tokens issued without these scopes are rejected — leave the variable empty
-while using scope-less `client_credentials` clients.
+per-user delegation via the userinfo claim. Caveat: the list is also enforced on every access token, so
+machine-to-machine tokens issued without these scopes are rejected — leave the variable empty while using
+scope-less `client_credentials` clients.
 
-`OAUTH_REQUIRED_SCOPES=openid dolibarr_api` (verified with LM Studio) is the recommended setting when
-the installed SmartAuth exposes the `dolibarr_api` scope: it is advertised as `scopes_supported`, so
+`OAUTH_REQUIRED_SCOPES=openid dolibarr_api` (verified with LM Studio) is the recommended setting when the
+installed SmartAuth exposes the `dolibarr_api` scope: it is advertised as `scopes_supported`, so
 interactive clients request both scopes, and the token then carries `dolibarr_api` which enables the
-per-user delegation via the userinfo claim. Caveat: the list is also enforced on every access token,
-so machine-to-machine tokens issued without these scopes are rejected — leave the variable empty
-while using scope-less `client_credentials` clients.
+per-user delegation via the userinfo claim. Caveat: the list is also enforced on every access token, so
+machine-to-machine tokens issued without these scopes are rejected — leave the variable empty while using
+scope-less `client_credentials` clients.
 
 ## OAuth clients
 

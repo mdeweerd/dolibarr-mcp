@@ -37,6 +37,19 @@ from starlette.types import Receive, Scope, Send
 # for the duration of the HTTP request so tool calls use the per-user key.
 current_oauth_api_key: contextvars.ContextVar[str | None] = contextvars.ContextVar("current_oauth_api_key", default=None)
 
+# Cache key (token ``sub`` claim) of the current request, so a 401/403 from the
+# Dolibarr API can drop the cached per-user key and force re-resolution.
+current_oauth_cache_key: contextvars.ContextVar[str | None] = contextvars.ContextVar("current_oauth_cache_key", default=None)
+
+# Cache of per-user API keys shared by the HTTP app resolver; entries are
+# ``(api_key, fetched_at_monotonic)`` tuples so they expire after a TTL.
+active_api_key_cache: dict = {}
+
+
+def invalidate_cached_api_key(cache: dict, cache_key) -> None:
+    """Drop a cached per-user API key (e.g. after a 401/403 from Dolibarr)."""
+    cache.pop(cache_key, None)
+
 
 def subject_user_id(claims: dict) -> int | None:
     """Extract the Dolibarr user rowid from a SmartAuth ``sub`` claim (``usr:<id>``)."""
@@ -54,14 +67,22 @@ async def resolve_dolibarr_api_key(
     bootstrap_api_key: str,
     user_id: int,
     cache: dict,
+    cache_ttl_seconds: float = 300.0,
+    cache_key=None,
 ) -> str | None:
     """Fetch the DOLIBARR_API_KEY (``llx_user.api_key``) of a Dolibarr user.
 
     Uses the server's bootstrap key on ``GET /users/{id}`` (the REST API returns
-    the decrypted ``api_key`` field). Results are cached per user id in ``cache``.
+    the decrypted ``api_key`` field). Results are cached in ``cache`` as
+    ``(api_key, fetched_at)`` tuples and re-fetched once the TTL expires.
+    ``cache_key`` overrides the cache key (defaults to ``user_id``) so callers
+    can index by the token ``sub`` claim.
     """
-    if user_id in cache:
-        return cache[user_id]
+    if cache_key is None:
+        cache_key = user_id
+    cached = cache.get(cache_key)
+    if cached is not None and (time.monotonic() - cached[1]) < cache_ttl_seconds:
+        return cached[0]
     url = f"{dolibarr_url.rstrip('/')}/users/{user_id}"
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
@@ -73,7 +94,7 @@ async def resolve_dolibarr_api_key(
         return None
     api_key = data.get("api_key") or None
     if api_key:
-        cache[user_id] = api_key
+        cache[cache_key] = (api_key, time.monotonic())
     return api_key
 
 
@@ -82,15 +103,18 @@ async def fetch_userinfo_api_key(
     token: str,
     cache_key: str,
     cache: dict,
+    cache_ttl_seconds: float = 300.0,
 ) -> str | None:
     """Fetch the ``dolibarr_api_key`` claim from the SmartAuth userinfo endpoint.
 
     Lets tool calls use the OAuth-authenticated user's own DOLIBARR_API_KEY
     without any bootstrap key. Results are cached per ``cache_key`` (the token
-    ``sub`` claim).
+    ``sub`` claim) as ``(api_key, fetched_at)`` tuples and re-fetched once the
+    TTL expires.
     """
-    if cache_key in cache:
-        return cache[cache_key]
+    cached = cache.get(cache_key)
+    if cached is not None and (time.monotonic() - cached[1]) < cache_ttl_seconds:
+        return cached[0]
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
             async with session.get(userinfo_url, headers={"Authorization": f"Bearer {token}"}) as resp:
@@ -101,7 +125,7 @@ async def fetch_userinfo_api_key(
         return None
     api_key = data.get("dolibarr_api_key") or None
     if api_key:
-        cache[cache_key] = api_key
+        cache[cache_key] = (api_key, time.monotonic())
     return api_key
 
 
@@ -273,11 +297,16 @@ class OAuthAuthMiddleware:
     through unauthenticated so clients can discover the protection metadata.
     """
 
-    def __init__(self, app, validator: SmartAuthTokenValidator, api_key_resolver=None):
+    def __init__(self, app, validator: SmartAuthTokenValidator, api_key_resolver=None, allow_server_key_fallback: bool = False):
         self.app = app
         self.validator = validator
         # Optional async callable (claims, token) -> per-user DOLIBARR_API_KEY (or None).
         self.api_key_resolver = api_key_resolver
+        # Fail closed by default: when the per-user key cannot be resolved the
+        # request is rejected instead of running with the server's
+        # DOLIBARR_API_KEY. The fallback is only honored behind this explicit
+        # opt-in (OAUTH_ALLOW_SERVER_KEY_FALLBACK=true).
+        self.allow_server_key_fallback = allow_server_key_fallback
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] != "http" or scope.get("method") == "OPTIONS":
@@ -313,9 +342,29 @@ class OAuthAuthMiddleware:
             api_key = await self.api_key_resolver(claims, token)
             if api_key:
                 ctx_token = current_oauth_api_key.set(api_key)
+                ctx_key = current_oauth_cache_key.set(str(claims.get("sub", "")))
                 try:
                     await self.app(scope, receive, send)
                 finally:
                     current_oauth_api_key.reset(ctx_token)
+                    current_oauth_cache_key.reset(ctx_key)
+                return
+            if not self.allow_server_key_fallback:
+                # Fail closed: never forward with the server's DOLIBARR_API_KEY
+                # (usually an admin key) when the per-user key is unresolvable.
+                response = Response(
+                    json.dumps(
+                        {
+                            "error": "forbidden",
+                            "error_description": (
+                                "Per-user Dolibarr API key could not be resolved and the server-key "
+                                "fallback is disabled (set OAUTH_ALLOW_SERVER_KEY_FALLBACK=true to allow it)."
+                            ),
+                        }
+                    ),
+                    status_code=403,
+                    media_type="application/json",
+                )
+                await response(scope, receive, send)
                 return
         await self.app(scope, receive, send)
