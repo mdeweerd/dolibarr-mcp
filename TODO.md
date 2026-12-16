@@ -5,6 +5,16 @@ recorded in git history and CHANGELOG.md).
 
 ## In progress
 
+- [ ] FR-10 — dispatcher validation for `upload_document`: ref/subdir exclusivity, modulepart mapping
+  (tax→subdir, bank→subdir, supplier_invoice→ref), original Dolibarr errors surfaced as-is. Selftests for
+  each refusal case.
+
+- [ ] FR-11 — `get_docs(topic?)` topics: `overview` (default), `documents`, `recurring_templates`,
+  `conventions`, English content. Selftests: unknown topic falls back to overview.
+
+- [ ] Bump server version to `YYYYMMDD.<idx>` format (client caches the schema at connector registration;
+  a deploy does not refresh it).
+
 - [x] Upstream PR review OAuth hardening (fail closed, mandatory `OAUTH_AUDIENCE`, exclusive auth modes,
   API-key cache TTL + renew on 401/403) — done on `feat/supplier-recurring-invoice-templates` (`b113775`
   red tests, `15aa1f8` fixes). Spec: FR-5.8–FR-5.11 in `SPECIFICATION.md`.

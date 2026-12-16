@@ -90,3 +90,12 @@ then fix, then green; reviewer's RS256 scenarios re-verified; pre-commit + unit 
 
 These are deliberately not in the current phases; promote them by updating SPECIFICATION.md first, in the
 same commit as the code.
+
+## Phase 10 — Server-side upload validation and get_docs topics (FR-10, FR-11)
+
+- Dispatcher validation for `upload_document`: `ref`/`subdir` exclusivity (FR-10.1), imposed `modulepart`
+  mapping tax/bank/supplier_invoice (FR-10.2), original Dolibarr errors surfaced as-is (FR-10.3).
+- `get_docs(topic?)` with topics `overview` (default, backward compatible), `documents`,
+  `recurring_templates`, `conventions` — English content (FR-11).
+- Selftests: dispatch of each refusal case (ref+subdir together, wrong modulepart mapping, unknown topic
+  falls back to overview). FR-10, FR-11.
