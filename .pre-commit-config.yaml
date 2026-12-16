@@ -1,6 +1,6 @@
 ---
 files: ^(.*\.(py|json|md|sh|yaml|cfg|txt))$
-exclude: ^(\.[^/]*cache/.*)$
+exclude: ^(\.[^/]*cache/.*|\.agents/.*)$
 repos:
   - repo: https://github.com/executablebooks/mdformat
     # Do this before other tools "fixing" the line endings
@@ -63,7 +63,7 @@ repos:
         args:
           # - --builtin=clear,rare,informal,usage,code,names,en-GB_to_en-US
           - --builtin=clear,rare,informal,usage,code,names
-          - --ignore-words-list=master,stdio,thirdparty,uis
+          - --ignore-words-list=master,stdio,thirdparty,uis,reday
           - --skip="./.*"
           - --quiet-level=2
   - repo: https://github.com/asottile/pyupgrade
