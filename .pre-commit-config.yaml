@@ -1,6 +1,6 @@
 ---
 files: ^(.*\.(py|json|md|sh|yaml|cfg|txt))$
-exclude: ^(\.[^/]*cache/.*|\.agents/.*)$
+exclude: ^(\.[^/]*cache/.*|\.venv/.*|\.agents/.*|SPECIFICATION\.md|PLAN\.md|TODO\.md)$
 repos:
   - repo: https://github.com/executablebooks/mdformat
     # Do this before other tools "fixing" the line endings

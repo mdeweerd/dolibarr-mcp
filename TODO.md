@@ -5,6 +5,11 @@ recorded in git history and CHANGELOG.md).
 
 ## In progress
 
+- [ ] FR-12 — `list_unpaid_invoices` (customer+supplier, typed filters incl. date range, minimal output),
+  English trigger vocabulary in back-office tool descriptions, `fk_soc`→`socid` fallback in all
+  summarize helpers. Selftests for each. One commit + one PR per FR (12.1, 12.2, 12.3).
+- [ ] Bump server version to next `YYYYMMDD.<idx>` on the last FR commit.
+
 - [ ] FR-10 — dispatcher validation for `upload_document`: ref/subdir exclusivity, modulepart mapping
   (tax→subdir, bank→subdir, supplier_invoice→ref), original Dolibarr errors surfaced as-is. Selftests for
   each refusal case.
