@@ -31,6 +31,11 @@ coverage, and contributor workflows.
   any released Dolibarr). `add_supplier_proposal_line` reads the instance version and refuses with an
   explicit error below Dolibarr 25.0.0, and `delete_supplier_proposal` refuses non-drafts so the trace of
   sent price requests is preserved.
+- **Supplier orders (purchase orders)** – lifecycle tools on `/supplierorders`: list (native status
+  keyword filter), CRUD, lines from Dolibarr 23, then `validate_supplier_order`,
+  `approve_supplier_order`, `send_supplier_order` and `receive_supplier_order`. Guards mirror the
+  Dolibarr UI where the REST API has none: only drafts are deleted, only approved orders are sent (no
+  status check in the API on 24.0.x and older), only sent orders are received.
 - **Advanced Search** – Server-side filtering for products, customers, and projects to minimize token
   usage and costs.
 - **Async/await HTTP client** – Efficient Dolibarr API wrapper with structured error handling.

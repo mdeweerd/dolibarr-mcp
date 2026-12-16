@@ -32,6 +32,16 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   document upload: those REST endpoints do not exist on any released Dolibarr (`POST /documents/upload`
   refuses `modulepart=supplier_proposal`).
 
+- Supplier orders (purchase orders, `/supplierorders`): `get_supplier_orders` (compact list filtered by
+  supplier via `thirdparty_ids` and by a native status keyword - draft, validated, approved, running,
+  received_start, received_end, cancelled, refused), `get_supplier_order_by_id`, `create_supplier_order`
+  (draft with its `PROVn` reference; the REST POST ignores a lines array, so lines are never sent at
+  creation), `update_supplier_order`, `delete_supplier_order` (draft only), `add_supplier_order_line`
+  (Dolibarr 23.0.0+ only: `POST /supplierorders/{id}/lines` was added in 23.0.0 with no 21.x backport),
+  `validate_supplier_order`, `approve_supplier_order` (a JSON body is sent: Dolibarr answers 403 on an
+  empty body), `send_supplier_order` (approved orders only: the route does not check the status on 24.0.x
+  and older) and `receive_supplier_order` (sent orders only, dispatches products into warehouses).
+
 - Emailing tools (email templates & mass mailings, Dolibarr >= 23, both endpoints probed and hidden when
   absent): `get_email_templates`, `get_email_template` (by id or exact label), `create_email_template`
   (Dolibarr requires `label`, `topic`, `type_template`), `update_email_template`
