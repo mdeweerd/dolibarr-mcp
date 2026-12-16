@@ -7,6 +7,7 @@ import base64
 import hmac
 import json
 import logging
+import re
 import sys
 import time
 import uuid
@@ -120,6 +121,11 @@ _SERVER_DOCS = {
         "tickets": "get_tickets, get_ticket_by_ref, search_tickets, create_ticket, add_ticket_message, update_ticket",
         "categories": "get_categories, set_thirdparty_category",
         "supplier_invoices": "get_supplier_invoices, create_supplier_invoice, supplier invoice lines/validate/pay, supplier invoice templates",
+        "supplier_proposals": (
+            "get_supplier_proposals, get_supplier_proposal_by_id, create_supplier_proposal, "
+            "update_supplier_proposal, delete_supplier_proposal (draft only), add_supplier_proposal_line "
+            "(Dolibarr 25.0.0+ only, refused with an explicit error on older instances)"
+        ),
         "bank": "get_bank_accounts, get_bank_lines, get_bank_line_links, create_bank_line",
         "social_contributions": "get_social_contributions, create/update_social_contribution, add_social_contribution_payment (skipped when the instance lacks the endpoint)",
         "emailing": (
@@ -172,6 +178,12 @@ _SERVER_DOCS = {
         "get_emailing_substitution_fields documents the substitution tags (__EMAIL__, __LASTNAME__, "
         "__OTHER1__..__OTHER5__, __UNSUBSCRIBE__, ...) usable in mailings and email templates: static "
         "catalogue built from the Dolibarr source, no instance call.",
+        "Supplier proposals (price requests) have no REST endpoint to validate, update or delete a line "
+        "on ANY released Dolibarr, and POST /documents/upload refuses modulepart=supplier_proposal: "
+        "validate, edit lines and attach files from the Dolibarr UI (or modulepart=societe on the third "
+        "party). A lines array in POST /supplierproposals inserts empty lines on Dolibarr <= 24.0.x "
+        "(fixed in develop only), so create_supplier_proposal never sends lines; price requests also "
+        "have no validity date (expose delivery_date instead).",
     ],
 }
 INVOICE_SORT_FIELDS = {"date": "t.datef", "ref": "t.ref", "id": "t.rowid"}
@@ -180,6 +192,11 @@ INVOICE_TYPE_LABELS = {0: "standard", 1: "replacement", 2: "credit_note", 3: "de
 PROPOSAL_SORT_FIELDS = {"date": "t.datep", "ref": "t.ref", "id": "t.rowid"}
 PROPOSAL_STATUS_LABELS = {0: "draft", 1: "validated", 2: "signed", 3: "not_signed", 4: "billed"}
 PROPOSAL_STATUS_CODES = {label: code for code, label in PROPOSAL_STATUS_LABELS.items()}
+# Supplier proposals have no proposal date or end-of-validity column (llx_supplier_proposal),
+# so the list sorts on the creation date.
+SUPPLIER_PROPOSAL_SORT_FIELDS = {"date": "t.datec", "ref": "t.ref", "id": "t.rowid"}
+SUPPLIER_PROPOSAL_STATUS_LABELS = {0: "draft", 1: "validated", 2: "signed", 3: "not_signed", 4: "closed"}
+SUPPLIER_PROPOSAL_STATUS_CODES = {label: code for code, label in SUPPLIER_PROPOSAL_STATUS_LABELS.items()}
 
 
 def _to_iso_date(value: Any) -> str | None:
@@ -240,6 +257,23 @@ def _summarize_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
         "total_ttc": proposal.get("total_ttc"),
         "status": PROPOSAL_STATUS_LABELS.get(status, status) if status is not None else None,
         "project_id": _to_int(proposal.get("fk_project")),
+    }
+
+
+def _summarize_supplier_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
+    """Compact summary of a supplier proposal (price request)."""
+    status = _to_int(proposal.get("status", proposal.get("statut")))
+    return {
+        "id": _to_int(proposal.get("id")),
+        "ref": proposal.get("ref"),
+        "socid": _to_int(proposal.get("socid")),
+        "date": _to_iso_date(proposal.get("date") or proposal.get("datep") or proposal.get("datec")),
+        "delivery_date": _to_iso_date(proposal.get("delivery_date") or proposal.get("date_livraison")),
+        "total_ht": proposal.get("total_ht"),
+        "total_tva": proposal.get("total_tva"),
+        "total_ttc": proposal.get("total_ttc"),
+        "status": SUPPLIER_PROPOSAL_STATUS_LABELS.get(status, status) if status is not None else None,
+        "project_id": _to_int(proposal.get("fk_projet") or proposal.get("fk_project")),
     }
 
 
@@ -827,6 +861,30 @@ async def _endpoint_available(endpoint: str, *, no_cache: bool = False) -> bool:
             available = False
     _capability_cache[endpoint] = (now, available)
     return available
+
+
+_DOLIBARR_VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+async def _dolibarr_version(client: DolibarrClient) -> tuple[int, ...] | None:
+    """Parse the instance's Dolibarr version as an int tuple, None when unreadable."""
+    try:
+        status = await client.get_status()
+    except DolibarrAPIError:
+        return None
+    raw = None
+    if isinstance(status, dict):
+        success = status.get("success")
+        if isinstance(success, dict):
+            raw = success.get("dolibarr_version")
+        if raw is None:
+            raw = status.get("dolibarr_version")
+    if not isinstance(raw, str):
+        return None
+    match = _DOLIBARR_VERSION_RE.match(raw.strip())
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
 
 
 @server.list_tools()
@@ -2876,6 +2934,222 @@ def _all_tools():
                 "additionalProperties": False,
             },
         ),
+        # Supplier Proposals (Price Requests)
+        Tool(
+            name="get_supplier_proposals",
+            description=(
+                "List supplier proposals (price requests sent TO suppliers), newest first by default, "
+                "optionally filtered by supplier and/or status. Resolve the supplier's socid first "
+                "(search_thirdparties) and pass it as supplier_id. Returns a compact summary per proposal; "
+                "use get_supplier_proposal_by_id for lines and full details."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_id": {
+                        "type": "integer",
+                        "description": "Only price requests of this supplier third party (socid).",
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": list(SUPPLIER_PROPOSAL_STATUS_CODES),
+                        "description": "Price request status filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of price requests per page (default: 20, max: 200).",
+                        "default": 20,
+                        "minimum": 1,
+                        "maximum": 200,
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Zero-based page number (default: 0).",
+                        "default": 0,
+                        "minimum": 0,
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["date", "ref", "id"],
+                        "description": "Sort field (default: date, the creation date).",
+                        "default": "date",
+                    },
+                    "sort_order": {
+                        "type": "string",
+                        "enum": ["desc", "asc"],
+                        "description": "Sort order (default: desc, newest first).",
+                        "default": "desc",
+                    },
+                    "full": {
+                        "type": "boolean",
+                        "description": "Return the raw Dolibarr objects instead of the compact summary.",
+                        "default": False,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_supplier_proposal_by_id",
+            description=("Get one supplier proposal (price request), lines included, by its numeric Dolibarr ID."),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_proposal_id": {
+                        "type": "integer",
+                        "description": "Numeric Dolibarr supplier proposal ID.",
+                    }
+                },
+                "required": ["supplier_proposal_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="create_supplier_proposal",
+            description=(
+                "ALWAYS creates a new draft supplier proposal (price request) with a (PROVn) reference; "
+                "it stays a draft until it is validated from the Dolibarr UI. Resolve the supplier ID "
+                "first (search_thirdparties). NO lines can be passed here: on Dolibarr <= 24.0.x a lines "
+                "array inserts empty lines (fixed upstream in 25 only), and lines are added afterwards "
+                "with add_supplier_proposal_line (Dolibarr 25+). Returns the new supplier_proposal_id "
+                "and the draft ref."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_id": {
+                        "type": "integer",
+                        "description": "Supplier third party ID (socid)",
+                    },
+                    "delivery_date": {
+                        "type": "string",
+                        "description": "Delivery date (YYYY-MM-DD, optional; price requests have no validity date)",
+                    },
+                    "payment_terms_id": {
+                        "type": "integer",
+                        "description": "Payment terms ID (c_payment_term rowid)",
+                    },
+                    "payment_mode_id": {
+                        "type": "integer",
+                        "description": "Payment method ID (c_paiement id)",
+                    },
+                    "project_id": {
+                        "type": "integer",
+                        "description": "Linked project ID",
+                    },
+                    "note_public": {
+                        "type": "string",
+                        "description": "Public note, printed on the PDF",
+                    },
+                    "note_private": {
+                        "type": "string",
+                        "description": "Private note, internal only",
+                    },
+                },
+                "required": ["supplier_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_supplier_proposal",
+            description=(
+                "Update the header of an existing supplier proposal (price request): notes, delivery "
+                "date, payment terms/mode, project. Lines are not touched."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_proposal_id": {
+                        "type": "integer",
+                        "description": "Supplier proposal ID to update",
+                    },
+                    "delivery_date": {
+                        "type": "string",
+                        "description": "Delivery date (YYYY-MM-DD)",
+                    },
+                    "payment_terms_id": {
+                        "type": "integer",
+                        "description": "Payment terms ID (c_payment_term rowid)",
+                    },
+                    "payment_mode_id": {
+                        "type": "integer",
+                        "description": "Payment method ID (c_paiement id)",
+                    },
+                    "project_id": {
+                        "type": "integer",
+                        "description": "Linked project ID",
+                    },
+                    "note_public": {
+                        "type": "string",
+                        "description": "Public note, printed on the PDF",
+                    },
+                    "note_private": {
+                        "type": "string",
+                        "description": "Private note, internal only",
+                    },
+                },
+                "required": ["supplier_proposal_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="delete_supplier_proposal",
+            description=(
+                "Delete a supplier proposal (price request). DRAFT ONLY: a proposal that was answered, "
+                "signed, refused or closed is refused, so the trace of sent price requests is preserved."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_proposal_id": {
+                        "type": "integer",
+                        "description": "Supplier proposal ID to delete",
+                    }
+                },
+                "required": ["supplier_proposal_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="add_supplier_proposal_line",
+            description=(
+                "Add a line to a draft supplier proposal (price request). Dolibarr 25.0.0+ ONLY: the "
+                "underlying POST /supplierproposals/{id}/line route does not exist on 24.0.x and older "
+                "(the call is refused with an explicit error on those instances); there is no REST "
+                "endpoint to update or delete a line on any released version, and no validate endpoint "
+                "either - validate from the Dolibarr UI. Returns the new line ID."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_proposal_id": {
+                        "type": "integer",
+                        "description": "Supplier proposal ID",
+                    },
+                    "desc": {
+                        "type": "string",
+                        "description": "Line description (HTML allowed). For a product line, extra text under the label.",
+                    },
+                    "qty": {"type": "number", "description": "Quantity"},
+                    "subprice": {"type": "number", "description": "Unit price excluding tax"},
+                    "vat": {"type": "number", "description": "VAT rate in percent (e.g. 20)"},
+                    "remise_percent": {
+                        "type": "number",
+                        "description": "Line discount in percent (100 = free of charge)",
+                    },
+                    "product_id": {
+                        "type": "integer",
+                        "description": "Product or service ID to link (optional)",
+                    },
+                    "product_type": {
+                        "type": "integer",
+                        "description": "Type of line (0=Product, 1=Service)",
+                    },
+                },
+                "required": ["supplier_proposal_id", "qty", "subprice"],
+                "additionalProperties": False,
+            },
+        ),
         # Contact Management CRUD
         Tool(
             name="get_contacts",
@@ -4596,6 +4870,65 @@ async def handle_call_tool(name: str, arguments: dict):
 
             elif name == "validate_proposal":
                 result = await client.validate_proposal(arguments["proposal_id"])
+
+            # Supplier Proposals (Price Requests)
+            elif name == "get_supplier_proposals":
+                limit = max(1, min(int(arguments.get("limit", 20)), INVOICE_LIST_MAX_LIMIT))
+                sort_by = arguments.get("sort_by", "date")
+                sort_order = arguments.get("sort_order", "desc")
+                if sort_by not in SUPPLIER_PROPOSAL_SORT_FIELDS:
+                    raise ValueError(f"sort_by must be one of {sorted(SUPPLIER_PROPOSAL_SORT_FIELDS)}")
+                if sort_order not in ("asc", "desc"):
+                    raise ValueError("sort_order must be 'asc' or 'desc'")
+                status = arguments.get("status")
+                if status is not None and status not in SUPPLIER_PROPOSAL_STATUS_CODES:
+                    raise ValueError(f"status must be one of {list(SUPPLIER_PROPOSAL_STATUS_CODES)}")
+                proposals = await client.get_supplier_proposals(
+                    limit=limit,
+                    supplier_id=arguments.get("supplier_id"),
+                    status=SUPPLIER_PROPOSAL_STATUS_CODES[status] if status is not None else None,
+                    page=max(0, int(arguments.get("page", 0))),
+                    sortfield=SUPPLIER_PROPOSAL_SORT_FIELDS[sort_by],
+                    sortorder=sort_order.upper(),
+                )
+                if arguments.get("full"):
+                    result = proposals
+                else:
+                    result = [_summarize_supplier_proposal(p) for p in proposals]
+
+            elif name == "get_supplier_proposal_by_id":
+                result = await client.get_supplier_proposal_by_id(arguments["supplier_proposal_id"])
+
+            elif name == "create_supplier_proposal":
+                result = await client.create_supplier_proposal(**arguments)
+
+            elif name == "update_supplier_proposal":
+                supplier_proposal_id = arguments.pop("supplier_proposal_id")
+                result = await client.update_supplier_proposal(supplier_proposal_id, **arguments)
+
+            elif name == "delete_supplier_proposal":
+                result = await client.delete_supplier_proposal(arguments["supplier_proposal_id"])
+
+            elif name == "add_supplier_proposal_line":
+                # POST /supplierproposals/{id}/line exists only on Dolibarr >= 25.0.0
+                # (no 24.0.x backport): read the instance version and refuse on older
+                # versions instead of letting the call hit a missing route.
+                version = await _dolibarr_version(client)
+                if version is None or version < (25, 0, 0):
+                    result = {
+                        "error": "Unsupported Dolibarr version",
+                        "status": 501,
+                        "message": (
+                            "add_supplier_proposal_line requires Dolibarr 25.0.0 or newer: the REST route "
+                            "POST /supplierproposals/{id}/line was added in 25.0.0 and has no 24.0.x "
+                            "backport, and this instance does not report a compatible version. On older "
+                            "versions a price request has no line endpoint at all: add lines from the "
+                            "Dolibarr UI."
+                        ),
+                    }
+                else:
+                    supplier_proposal_id = arguments.pop("supplier_proposal_id")
+                    result = await client.add_supplier_proposal_line(supplier_proposal_id, **arguments)
 
             # Contact Management
             elif name == "get_contacts":
