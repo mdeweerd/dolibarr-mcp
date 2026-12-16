@@ -32,9 +32,12 @@ async def test_get_docs_returns_version_endpoints_limits_quirks():
         assert any("idprof1/idprof2" in q for q in payload["quirks"])
 
 
-def test_get_docs_schema_takes_no_arguments():
+def test_get_docs_schema_has_optional_topic():
+    # FR-11: topic is optional, default "overview" (backward compatible with the no-argument call).
     schema = _tool("get_docs").inputSchema
-    assert schema["properties"] == {}
+    assert "topic" in schema["properties"]
+    assert schema["properties"]["topic"]["default"] == "overview"
+    assert "topic" not in schema.get("required", [])
     assert schema["additionalProperties"] is False
 
 

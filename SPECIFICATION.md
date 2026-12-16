@@ -233,6 +233,42 @@ as a documented fallback. Priorities 1/3/5 cover ~90% of the session's calls; 2/
   operations) with an optional `confirmation_reason` argument that is logged with the call; the goal is a
   zero usage rate in steady state, not its removal.
 
+### FR-10 — Server-side validation for `upload_document`
+
+The contract rules of `POST /documents/upload` move from agent skill knowledge into the server, so every
+agent gets them from the served schema and the dispatcher.
+
+- FR-10.1: `ref` and `subdir` are mutually exclusive — Dolibarr returns a silent HTTP 500 when both are
+  sent (swagger `createDocumentsModel`: "subdir Only if $ref is not provided"). The dispatcher rejects
+  the call with an explicit error naming the field to remove.
+- FR-10.2: imposed `modulepart` mapping, validated in the dispatcher:
+  - `modulepart=tax` (social charge sheet): `subdir` = charge rowid, never `ref`;
+  - `modulepart=bank` (bank statement line): `subdir` = statement line id, never `ref`;
+  - `modulepart=supplier_invoice`: `ref` = document reference, never `subdir`.
+- FR-10.3: original Dolibarr error messages (message + HTTP code) are surfaced as-is in the tool error —
+  never replaced by a generic "Validation failed".
+- FR-10.4: amounts are in euros (float), never in cents — documented in tool descriptions.
+
+### FR-11 — `get_docs` topics
+
+- FR-11.1: `get_docs` gains an optional `topic` argument: `overview` (default) | `documents` |
+  `recurring_templates` | `conventions`.
+- FR-11.2: topic `documents` documents the `ref`/`subdir` exclusivity and the `modulepart` mapping
+  (FR-10), plus the attachment naming convention.
+- FR-11.3: topic `recurring_templates` documents that `llx_facture_fourn_rec` /
+  `llx_facture_fourn_det_rec` are covered by no stock REST endpoint (verified against the swagger of
+  released Dolibarr versions), that the FR-8 tools are the official MCP path, the semantics of the
+  recurring revision (each generated draft copies the template amounts at generation time; update the
+  template line before the monthly generation), and the UI verification link
+  `fourn/facture/card-rec.php?id={id}`.
+- FR-11.4: topic `conventions` documents business conventions: one social charge (account 4111) per levy
+  with end-of-quarter due date, unpaid at creation; supplier invoice link
+  `fourn/facture/card.php?facid={id}`.
+- FR-11.5: content is served in French (primary client agents have French skills); the `overview` topic
+  lists the available topics.
+- FR-11.6: strict backward compatibility — `topic` is optional, default `overview` returns the same
+  payload as before plus the topic list.
+
 ## Data model
 
 The server is stateless; it holds only:
