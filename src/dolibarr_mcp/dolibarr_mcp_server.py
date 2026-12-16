@@ -199,6 +199,57 @@ _SERVER_DOCS = {
         "no tool here.",
     ],
 }
+
+# Topic documents served by get_docs(topic=...) (FR-11). French: primary clients are agents with
+# French skills.
+_DOCS_TOPICS: dict[str, Any] = {
+    "documents": {
+        "ref_subdir_exclusif": (
+            "ref et subdir sont exclusifs : Dolibarr renvoie une erreur HTTP 500 silencieuse quand les "
+            "deux sont fournis (swagger createDocumentsModel : 'subdir Only if $ref is not provided'). "
+            "Le serveur MCP valide cela dans le dispatcher et refuse l'appel avec un message nommant le "
+            "champ a retirer."
+        ),
+        "mapping_modulepart": {
+            "tax": "fiche cotisation/taxe sociale : subdir = rowid de la fiche, jamais ref",
+            "bank": "ligne bancaire : subdir = id de la ligne, jamais ref",
+            "supplier_invoice": "ref = reference du document, jamais subdir",
+        },
+        "montants": "Les montants sont en euros (float), jamais en centimes.",
+        "erreurs": (
+            "Les messages d'erreur Dolibarr d'origine (message + code HTTP) sont remontes tels quels "
+            "dans l'erreur d'outil, jamais remplaces par un 'Validation failed' generique."
+        ),
+        "nommmage": (
+            "Pieces attachees conservees avec leur nom original dans Dolibarr ; original_file renvoye "
+            "par upload_document / get_documents sert pour download_document et delete_document."
+        ),
+    },
+    "recurring_templates": {
+        "tables": (
+            "llx_facture_fourn_rec / llx_facture_fourn_det_rec ne sont exposees par aucun endpoint REST "
+            "de Dolibarr (verifie sur les versions releasees : swagger sans route, classe API "
+            "SupplierInvoices sans methode templates). Les outils MCP get_supplier_invoice_templates / "
+            "get_supplier_invoice_template / update_supplier_invoice_template / "
+            "update_supplier_invoice_template_line sont la voie officielle ; ils appellent la route "
+            "would-be supplierinvoices/templates et renvoient une erreur structuree pointant vers l'UI "
+            "quand l'endpoint est absent."
+        ),
+        "semantique_revision": (
+            "Chaque brouillon genere copie les montants du modele au moment de la generation ; la ligne "
+            "doit etre mise a jour avant la generation (cron mensuel)."
+        ),
+        "lien_ui": "fourn/facture/card-rec.php?id={id} pour verification visuelle.",
+    },
+    "conventions": {
+        "cotisation": (
+            "Une charge 'Cotisation/taxe sociale' (compte 4111) par prelevement, echeance en fin de "
+            "trimestre, non payee a la creation."
+        ),
+        "lien_fiche_fournisseur": "fourn/facture/card.php?facid={id}",
+    },
+}
+
 INVOICE_SORT_FIELDS = {"date": "t.datef", "ref": "t.ref", "id": "t.rowid"}
 INVOICE_STATUS_LABELS = {0: "draft", 1: "unpaid", 2: "paid", 3: "cancelled"}
 INVOICE_TYPE_LABELS = {0: "standard", 1: "replacement", 2: "credit_note", 3: "deposit"}
@@ -1022,10 +1073,24 @@ def _all_tools():
             description=(
                 "Server-served knowledge: Dolibarr version, the table of wrapped endpoints, pagination limits and "
                 "known quirks (e.g. update_customer returns the full updated third party; send SIREN/SIRET as "
-                "idprof1/idprof2, not 'siren'/'siret'). Call this to understand the tool surface instead of "
-                "exploring the raw API. No arguments."
+                "idprof1/idprof2, not 'siren'/'siret'). Optional 'topic' selects a focused document: "
+                "'overview' (default, lists all topics), 'documents' (upload contract: ref/subdir exclusivity, "
+                "modulepart mapping), 'recurring_templates' (supplier recurring invoice templates semantics), "
+                "'conventions' (business conventions). Call this to understand the tool surface instead of "
+                "exploring the raw API."
             ),
-            inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "enum": ["overview", "documents", "recurring_templates", "conventions"],
+                        "description": "Topic to return (default: 'overview'). Unknown values fall back to 'overview'.",
+                        "default": "overview",
+                    },
+                },
+                "additionalProperties": False,
+            },
         ),
         Tool(
             name="feedback",
@@ -4106,8 +4171,11 @@ def _all_tools():
                 "supplier_invoice -> '{id mod 10}/{floor(id/10) mod 10}/{ref}/{filename}' (pass both "
                 "ref and id), tax -> subdir = social-charge rowid, bank -> subdir = "
                 "'{account_id}/statement/{num}' (statement number YYYYMM), other moduleparts -> "
-                "'{ref}/{filename}'. With overwrite=true (default) an existing file is replaced "
-                "instead of being left untouched."
+                "'{ref}/{filename}'. ref and subdir are mutually exclusive (the server rejects the "
+                "call when both are sent). modulepart=tax and modulepart=bank require subdir, never "
+                "ref; modulepart=supplier_invoice requires ref, never subdir. Amounts elsewhere in "
+                "the API are in euros (float), never in cents. With overwrite=true (default) an "
+                "existing file is replaced instead of being left untouched."
             ),
             inputSchema={
                 "type": "object",
@@ -4796,7 +4864,18 @@ async def handle_call_tool(name: str, arguments: dict):
                         version = success.get("dolibarr_version")
                     if version is None:
                         version = status.get("dolibarr_version")
-                result = {"dolibarr_version": version, "server_version": __version__, **_SERVER_DOCS}
+                topic = arguments.get("topic", "overview")
+                if topic not in ("overview", "documents", "recurring_templates", "conventions"):
+                    topic = "overview"
+                result = {
+                    "dolibarr_version": version,
+                    "server_version": __version__,
+                    "topic": topic,
+                    "available_topics": ["overview", "documents", "recurring_templates", "conventions"],
+                    **_SERVER_DOCS,
+                }
+                if topic != "overview":
+                    result["topic_content"] = _DOCS_TOPICS[topic]
 
             elif name == "feedback":
                 # Only the two declared fields are journaled; anything else in arguments is ignored.
@@ -5588,6 +5667,21 @@ async def handle_call_tool(name: str, arguments: dict):
                 modulepart = arguments["modulepart"]
                 ref = arguments.get("ref")
                 obj_id = arguments.get("id")
+                subdir = arguments.get("subdir")
+                # FR-10.1: ref and subdir are mutually exclusive (Dolibarr answers a silent
+                # HTTP 500 when both are sent — swagger: "subdir Only if $ref is not provided").
+                if ref and subdir:
+                    field_to_remove = "'subdir'" if modulepart in ("tax", "bank") else "'ref'"
+                    raise ValueError(
+                        f"ref and subdir are mutually exclusive: remove {field_to_remove} " f"for modulepart={modulepart!r}."
+                    )
+                # FR-10.2: imposed modulepart mapping.
+                if modulepart == "tax" and ref:
+                    raise ValueError("modulepart='tax' requires subdir = the social-charge rowid, never ref.")
+                if modulepart == "bank" and ref:
+                    raise ValueError("modulepart='bank' requires subdir = the bank line id, never ref.")
+                if modulepart == "supplier_invoice" and subdir:
+                    raise ValueError("modulepart='supplier_invoice' requires ref = the document reference, never subdir.")
                 if modulepart == "supplier_invoice":
                     ref, obj_id = await _resolve_supplier_invoice_ref_id(client, ref, obj_id)
                 result = await client.upload_document(
@@ -5596,7 +5690,7 @@ async def handle_call_tool(name: str, arguments: dict):
                     filecontent=arguments["filecontent"],
                     ref=ref,
                     id=obj_id,
-                    subdir=arguments.get("subdir"),
+                    subdir=subdir,
                     overwrite=arguments.get("overwrite", True),
                 )
 
