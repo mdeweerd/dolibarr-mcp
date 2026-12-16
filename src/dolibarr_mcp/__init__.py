@@ -4,7 +4,7 @@ Dolibarr MCP Server Package
 Professional Model Context Protocol server for complete Dolibarr ERP/CRM management.
 """
 
-__version__ = "20261216.0"
+__version__ = "20261216.1"
 __author__ = "Dolibarr MCP Team"
 
 from .config import Config

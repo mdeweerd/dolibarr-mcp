@@ -319,7 +319,7 @@ def _summarize_invoice(invoice: dict[str, Any]) -> dict[str, Any]:
         "id": _to_int(invoice.get("id")),
         "ref": invoice.get("ref"),
         "ref_client": invoice.get("ref_client") or None,
-        "socid": _to_int(invoice.get("socid")),
+        "socid": _to_int(invoice.get("socid", invoice.get("fk_soc"))),
         "type": INVOICE_TYPE_LABELS.get(inv_type, inv_type) if inv_type is not None else None,
         "date": _to_iso_date(invoice.get("date")),
         "due_date": _to_iso_date(invoice.get("date_lim_reglement")),
@@ -340,7 +340,7 @@ def _summarize_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
         "id": _to_int(proposal.get("id")),
         "ref": proposal.get("ref"),
         "ref_client": proposal.get("ref_client") or None,
-        "socid": _to_int(proposal.get("socid")),
+        "socid": _to_int(proposal.get("socid", proposal.get("fk_soc"))),
         "date": _to_iso_date(proposal.get("date") or proposal.get("datep")),
         "end_of_validity": _to_iso_date(proposal.get("fin_validite")),
         "total_ht": proposal.get("total_ht"),
@@ -357,7 +357,7 @@ def _summarize_supplier_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": _to_int(proposal.get("id")),
         "ref": proposal.get("ref"),
-        "socid": _to_int(proposal.get("socid")),
+        "socid": _to_int(proposal.get("socid", proposal.get("fk_soc"))),
         "date": _to_iso_date(proposal.get("date") or proposal.get("datep") or proposal.get("datec")),
         "delivery_date": _to_iso_date(proposal.get("delivery_date") or proposal.get("date_livraison")),
         "total_ht": proposal.get("total_ht"),
@@ -375,7 +375,7 @@ def _summarize_supplier_order(order: dict[str, Any]) -> dict[str, Any]:
         "id": _to_int(order.get("id")),
         "ref": order.get("ref"),
         "ref_supplier": order.get("ref_supplier") or None,
-        "socid": _to_int(order.get("socid")),
+        "socid": _to_int(order.get("socid", order.get("fk_soc"))),
         "date": _to_iso_date(order.get("date_commande") or order.get("date")),
         "delivery_date": _to_iso_date(order.get("delivery_date") or order.get("date_livraison")),
         "total_ht": order.get("total_ht"),
@@ -394,7 +394,7 @@ def _summarize_supplier_invoice(invoice: dict[str, Any]) -> dict[str, Any]:
         "id": _to_int(invoice.get("id")),
         "ref": invoice.get("ref"),
         "ref_supplier": invoice.get("ref_supplier") or None,
-        "socid": _to_int(invoice.get("socid")),
+        "socid": _to_int(invoice.get("socid", invoice.get("fk_soc"))),
         "type": INVOICE_TYPE_LABELS.get(inv_type, inv_type) if inv_type is not None else None,
         "date": _to_iso_date(invoice.get("date")),
         "due_date": _to_iso_date(invoice.get("date_lim_reglement")),
@@ -2290,7 +2290,7 @@ def _all_tools():
                 "date_from/date_to (invoice date range YYYY-MM-DD), paid (bool: false = unpaid only). "
                 "Returns minimal fields per invoice: id, ref, ref_supplier (supplier only), direction, "
                 "socid, date, due_date, total_ttc, remain_to_pay, status, paid. "
-                "Example: {\"direction\": \"both\", \"paid\": false, \"date_to\": \"2026-12-31\"}."
+                'Example: {"direction": "both", "paid": false, "date_to": "2026-12-31"}.'
             ),
             inputSchema={
                 "type": "object",
@@ -5239,9 +5239,7 @@ async def handle_call_tool(name: str, arguments: dict):
                 )
                 result = {}
                 if "customer" in raw:
-                    result["customer"] = [
-                        {**_summarize_invoice(inv), "direction": "customer"} for inv in raw["customer"]
-                    ]
+                    result["customer"] = [{**_summarize_invoice(inv), "direction": "customer"} for inv in raw["customer"]]
                 if "supplier" in raw:
                     result["supplier"] = [
                         {**_summarize_supplier_invoice(inv), "direction": "supplier"} for inv in raw["supplier"]
