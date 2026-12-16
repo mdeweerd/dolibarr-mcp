@@ -2202,9 +2202,11 @@ def _all_tools():
         Tool(
             name="get_invoice_payments",
             description=(
-                "List the payments recorded on an invoice, with date, amount, payment mode, "
-                "num_payment and bank account per payment. direction selects the customer "
-                "(GET /invoices/{id}/payments) or supplier (GET /supplierinvoices/{id}/payments) side."
+                "List the payments recorded on an invoice — the payment history, real dates and amounts. "
+                "Use for 'payments on an invoice', 'payment history', 'règlement', 'was this invoice paid'. "
+                "Returns date, amount, payment mode, num_payment and bank account per payment. "
+                "direction selects the customer (GET /invoices/{id}/payments) or supplier "
+                "(GET /supplierinvoices/{id}/payments) side."
             ),
             inputSchema={
                 "type": "object",
@@ -2225,11 +2227,13 @@ def _all_tools():
         Tool(
             name="get_supplier_invoices",
             description=(
-                "List supplier invoices, newest first by default. Returns a compact summary per invoice "
-                "(ref, supplier ref, dates, totals, status, remaining amount) — never the raw objects. "
-                "Accepts a single filter condition per call (Dolibarr sqlfilters return 0 rows for combined "
-                "conditions): filter by supplier_id, ref_supplier or status, one at a time. "
-                "Use page to walk through larger result sets."
+                "List supplier invoices — 'unpaid supplier invoices', 'accounts payable', 'AP', "
+                "'factures fournisseurs impayées'. Newest first by default. Returns a compact summary "
+                "per invoice (ref, supplier ref, dates, totals, status, remaining amount) — never the "
+                "raw objects. Accepts a single filter condition per call (Dolibarr sqlfilters return 0 "
+                "rows for combined conditions): filter by supplier_id, ref_supplier or status, one at a "
+                "time. Use page to walk through larger result sets. For a combined customer+supplier "
+                "unpaid view with date range, use list_unpaid_invoices."
             ),
             inputSchema={
                 "type": "object",
@@ -2639,7 +2643,8 @@ def _all_tools():
             name="get_bank_lines",
             description=(
                 "List the bank lines of an account as compact rows (rowid, datev, dateo, label, amount, "
-                "num_releve, rappro flag) for statement reconciliation - the raw objects are ~10 KB each. "
+                "num_releve, rappro flag) for statement reconciliation — 'bank statement lines', "
+                "'relevé bancaire', 'bank reconciliation'. The raw objects are ~10 KB each. "
                 "Filters: from/to (YYYY-MM-DD, on the value date datev), label_contains, num_releve "
                 "(bank statement number, e.g. '2026/02'), amount (exact). Filtering is done server-side "
                 "with one single-condition sqlfilters call per filter, merged locally: this endpoint "
@@ -2669,7 +2674,9 @@ def _all_tools():
             name="get_bank_line_links",
             description=(
                 "Resolve the objects linked to a batch of bank lines in ONE call (each lookup costs ~1s "
-                "server-side): GET /bankaccounts/{id}/lines/{line_id}/links per line. Payment-generated "
+                "server-side): GET /bankaccounts/{id}/lines/{line_id}/links per line. Use this to match a "
+                "bank line to the invoice or social charge it settled — 'reconciliation', 'rapprochement', "
+                "'which invoice does this payment pay'. Payment-generated "
                 "lines carry labels like '(SocialContributionPayment)' or '(SupplierInvoicePayment)'; "
                 "the links tell which charge/invoice/payment was settled (type, label, url_id). "
                 "Returns {line_id: [links]}."
@@ -2718,8 +2725,9 @@ def _all_tools():
         Tool(
             name="get_social_contributions",
             description=(
-                "List social contributions (URSSAF, apprenticeship tax, CFE, insurance contributions...) "
-                "as a compact summary (id, label, type, amount, period, paid flag) - the raw objects are "
+                "List social contributions (URSSAF, CFE, apprenticeship tax, insurance contributions...) "
+                "as a compact summary (id, label, type, amount, period, paid flag) — use for 'cotisations', "
+                "'URSSAF', 'CFE', 'social charges', 'levy', 'prélèvements sociaux'. The raw objects are "
                 "~10 KB each. Optional filters: period (YYYY-MM-DD or timestamp), type (contribution type "
                 "id, e.g. 1), paid (true/false)."
             ),
@@ -4185,7 +4193,9 @@ def _all_tools():
         Tool(
             name="download_document",
             description=(
-                "Download one attached file. PDFs are returned as an embedded resource; files embedded in "
+                "Download one attached file — the supporting document (avis, relevé, scan). Use for "
+                "'download an attachment', 'justificatif', 'supporting document', 'get the PDF'. "
+                "PDFs are returned as an embedded resource; files embedded in "
                 "the PDF (e.g. the Factur-X 'factur-x.xml') are extracted and returned as text. Text files "
                 "are returned as text. Use get_documents first to obtain 'original_file'."
             ),
