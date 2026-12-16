@@ -2266,6 +2266,236 @@ class DolibarrClient:
         return await self.request("POST", f"supplierproposals/{supplier_proposal_id}/line", data=payload)
 
     # ============================================================================
+    # SUPPLIER ORDERS (PURCHASE ORDERS)
+    # ============================================================================
+
+    async def get_supplier_orders(
+        self,
+        limit: int = 20,
+        supplier_id: Optional[int] = None,
+        status: Optional[str] = None,
+        page: int = 0,
+        sortfield: Optional[str] = None,
+        sortorder: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Get list of supplier orders (purchase orders). ``page`` is zero-based.
+
+        ``supplier_id`` travels as the ``thirdparty_ids`` query parameter; ``status``
+        is the native keyword filter (draft, validated, approved, running,
+        received_start, received_end, cancelled, refused) - unlike most supplier
+        endpoints, no sqlfilters condition is needed.
+        """
+        params: Dict[str, Any] = {"limit": limit}
+        if supplier_id is not None:
+            params["thirdparty_ids"] = str(supplier_id)
+        if status is not None:
+            params["status"] = status
+        if page:
+            params["page"] = page
+        if sortfield:
+            params["sortfield"] = sortfield
+        if sortorder:
+            params["sortorder"] = sortorder
+
+        try:
+            result = await self.request("GET", "supplierorders", params=params)
+        except DolibarrAPIError as exc:
+            # Dolibarr answers 404 when the filtered list is empty.
+            if exc.status_code == 404:
+                return []
+            raise
+        return result if isinstance(result, list) else []
+
+    async def get_supplier_order_by_id(self, supplier_order_id: int) -> Dict[str, Any]:
+        """Get one supplier order (purchase order), lines included."""
+        return await self.request("GET", f"supplierorders/{supplier_order_id}")
+
+    def _prepare_supplier_order_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        aliases = {
+            "supplier_id": "socid",
+            "project_id": "fk_project",
+            "payment_terms_id": "fk_cond_reglement",
+            "payment_mode_id": "fk_mode_reglement",
+        }
+        for alias, field in aliases.items():
+            if alias in payload and field not in payload:
+                payload[field] = payload.pop(alias)
+        if "delivery_date" in payload:
+            payload["delivery_date"] = self._date_to_epoch(payload["delivery_date"])
+        return payload
+
+    async def create_supplier_order(
+        self,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Create a draft supplier order (purchase order) for a supplier.
+
+        No lines are sent at creation: the REST POST ignores a ``lines`` array,
+        so any ``lines`` argument is dropped. Lines are added afterwards with
+        ``add_supplier_order_line`` (Dolibarr 23+). Returns the new id together
+        with the draft (PROVn or CO...) reference.
+        """
+        payload = self._prepare_supplier_order_payload(self._merge_payload(data, **kwargs))
+        payload.pop("lines", None)
+        payload = self._validate_payload(
+            endpoint="supplierorders",
+            payload=payload,
+            required_fields=["socid"],
+        )
+        result = await self.request("POST", "supplierorders", data=payload)
+        order_id = self._extract_identifier(result)
+        ref = None
+        try:
+            draft = await self.request("GET", f"supplierorders/{order_id}")
+            if isinstance(draft, dict):
+                ref = draft.get("ref")
+        except DolibarrAPIError:
+            pass
+        return {"id": order_id, "ref": ref}
+
+    async def update_supplier_order(
+        self,
+        supplier_order_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update the header of a supplier order (purchase order)."""
+        payload = self._prepare_supplier_order_payload(self._merge_payload(data, **kwargs))
+        return await self.request("PUT", f"supplierorders/{supplier_order_id}", data=payload)
+
+    async def delete_supplier_order(self, supplier_order_id: int) -> Dict[str, Any]:
+        """Delete a supplier order (purchase order), draft only.
+
+        Dolibarr's REST delete has no status guard, so the client refuses an
+        order whose status is anything but draft (0) or unreadable.
+        """
+        self._require_positive_int_id("supplier_order_id", supplier_order_id, endpoint="supplierorders")
+        current = await self.request("GET", f"supplierorders/{supplier_order_id}")
+        status = self._to_int(current.get("status", current.get("statut")))
+        if status != 0:
+            message = (
+                f"supplier order {supplier_order_id} is not a draft (status {status}) and cannot be "
+                "deleted; only draft purchase orders are deleted"
+            )
+            raise DolibarrValidationError(
+                message=message,
+                status_code=409,
+                response_data=self._build_validation_error(
+                    endpoint=f"supplierorders/{supplier_order_id}",
+                    message=message,
+                    status=409,
+                ),
+            )
+        return await self.request("DELETE", f"supplierorders/{supplier_order_id}")
+
+    async def add_supplier_order_line(
+        self,
+        supplier_order_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Add a line to a draft supplier order; returns the line id.
+
+        The REST route ``POST /supplierorders/{id}/lines`` only exists on
+        Dolibarr >= 23.0.0; the server tool refuses the call with a clear
+        message on older instances.
+        """
+        payload = self._merge_payload(data, **kwargs)
+        if "product_id" in payload:
+            payload["fk_product"] = payload.pop("product_id")
+        self._map_line_vat(payload)
+        return await self.request("POST", f"supplierorders/{supplier_order_id}/lines", data=payload)
+
+    async def validate_supplier_order(
+        self, supplier_order_id: int, warehouse_id: int = 0, not_trigger: int = 0
+    ) -> Dict[str, Any]:
+        """Validate a draft supplier order (purchase order)."""
+        return await self.request(
+            "POST",
+            f"supplierorders/{supplier_order_id}/validate",
+            data={"idwarehouse": warehouse_id, "not_trigger": not_trigger},
+        )
+
+    async def approve_supplier_order(self, supplier_order_id: int, warehouse_id: int = 0, secondlevel: int = 0) -> Dict[str, Any]:
+        """Approve a validated supplier order. A JSON body is always sent
+        (Dolibarr answers 403 on an empty body, upstream FIXME)."""
+        return await self.request(
+            "POST",
+            f"supplierorders/{supplier_order_id}/approve",
+            data={"idwarehouse": warehouse_id, "secondlevel": secondlevel},
+        )
+
+    async def send_supplier_order(
+        self,
+        supplier_order_id: int,
+        date: str,
+        method: int = 0,
+        comment: str = "",
+    ) -> Dict[str, Any]:
+        """Send an approved supplier order to the supplier (makeorder).
+
+        Neither POST {id}/makeorder nor CommandeFournisseur::commande() checks
+        the status on Dolibarr 24.0.x and older (fixed upstream in develop
+        only), so the client refuses anything but an approved order (status 2).
+        """
+        self._require_positive_int_id("supplier_order_id", supplier_order_id, endpoint="supplierorders")
+        current = await self.request("GET", f"supplierorders/{supplier_order_id}")
+        status = self._to_int(current.get("status", current.get("statut")))
+        if status != 2:
+            message = (
+                f"supplier order {supplier_order_id} is not approved (status {status}) and cannot be "
+                "sent; only approved purchase orders are sent to the supplier"
+            )
+            raise DolibarrValidationError(
+                message=message,
+                status_code=409,
+                response_data=self._build_validation_error(
+                    endpoint=f"supplierorders/{supplier_order_id}",
+                    message=message,
+                    status=409,
+                ),
+            )
+        payload: Dict[str, Any] = {"date": self._date_to_epoch(date), "method": method, "comment": comment}
+        return await self.request("POST", f"supplierorders/{supplier_order_id}/makeorder", data=payload)
+
+    async def receive_supplier_order(
+        self,
+        supplier_order_id: int,
+        lines: List[Dict[str, Any]],
+        comment: str = "",
+        closeopenorder: int = 1,
+    ) -> Dict[str, Any]:
+        """Receive a sent supplier order (partial or complete).
+
+        The receive route has no status check on Dolibarr 24.0.x and older, so
+        the client refuses anything but a sent (3) or partially received (4) order.
+        """
+        self._require_positive_int_id("supplier_order_id", supplier_order_id, endpoint="supplierorders")
+        current = await self.request("GET", f"supplierorders/{supplier_order_id}")
+        status = self._to_int(current.get("status", current.get("statut")))
+        if status not in (3, 4):
+            message = (
+                f"supplier order {supplier_order_id} is not sent (status {status}) and cannot be "
+                "received; only sent or partially received purchase orders are received"
+            )
+            raise DolibarrValidationError(
+                message=message,
+                status_code=409,
+                response_data=self._build_validation_error(
+                    endpoint=f"supplierorders/{supplier_order_id}",
+                    message=message,
+                    status=409,
+                ),
+            )
+        payload: Dict[str, Any] = {
+            "closeopenorder": closeopenorder,
+            "comment": comment,
+            "lines": lines,
+        }
+        return await self.request("POST", f"supplierorders/{supplier_order_id}/receive", data=payload)
+
+    # ============================================================================
     # CONTACT MANAGEMENT
     # ============================================================================
 
