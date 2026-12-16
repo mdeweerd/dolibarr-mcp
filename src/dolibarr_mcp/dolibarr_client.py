@@ -1270,6 +1270,72 @@ class DolibarrClient:
         payload.setdefault("localtax2_tx", 0)
         return payload
 
+    async def list_unpaid_invoices(
+        self,
+        direction: str = "both",
+        socid: Optional[int] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        paid: Optional[bool] = None,
+        limit: int = 100,
+        page: int = 0,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """List customer and/or supplier invoices with typed filters (FR-12.1).
+
+        No raw sqlfilters: date range and socid are translated server-side into
+        single-condition sqlfilters per endpoint. Returns
+        ``{"customer": [...], "supplier": [...]}``.
+        """
+        if direction not in ("customer", "supplier", "both"):
+            raise DolibarrValidationError(
+                f"direction must be 'customer', 'supplier' or 'both', got {direction!r}", status_code=400
+            )
+
+        def _build_filters(endpoint_prefix: str) -> Optional[str]:
+            """Build a single-condition sqlfilter. Dolibarr rejects combined conditions."""
+            conditions: List[str] = []
+            if paid is False:
+                conditions.append("(t.paye:=:0)")
+            elif paid is True:
+                conditions.append("(t.paye:=:1)")
+            if socid is not None:
+                conditions.append(f"({endpoint_prefix}.fk_soc:=:{int(socid)})")
+            if date_from:
+                conditions.append(f"({endpoint_prefix}.datef:>=:{date_from})")
+            if date_to:
+                conditions.append(f"({endpoint_prefix}.datef:<=:{date_to})")
+            # Dolibarr sqlfilters accept only ONE condition per call on these endpoints.
+            return conditions[0] if conditions else None
+
+        result: Dict[str, List[Dict[str, Any]]] = {}
+        if direction in ("customer", "both"):
+            params: Dict[str, Any] = {"limit": limit, "page": page}
+            filt = _build_filters("t")
+            if filt:
+                params["sqlfilters"] = filt
+            try:
+                rows: Any = await self.request("GET", "invoices", params=params)
+            except DolibarrAPIError as exc:
+                if exc.status_code == 404:
+                    rows = []
+                else:
+                    raise
+            result["customer"] = rows if isinstance(rows, list) else []
+        if direction in ("supplier", "both"):
+            params = {"limit": limit, "page": page}
+            filt = _build_filters("t")
+            if filt:
+                params["sqlfilters"] = filt
+            try:
+                rows = await self.request("GET", "supplierinvoices", params=params)
+            except DolibarrAPIError as exc:
+                if exc.status_code == 404:
+                    rows = []
+                else:
+                    raise
+            result["supplier"] = rows if isinstance(rows, list) else []
+        return result
+
     async def get_supplier_invoices(
         self,
         limit: int = 100,

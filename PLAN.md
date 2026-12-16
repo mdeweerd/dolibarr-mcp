@@ -99,3 +99,13 @@ same commit as the code.
   `recurring_templates`, `conventions` — French content (FR-11).
 - Selftests: dispatch of each refusal case (ref+subdir together, wrong modulepart mapping, unknown topic
   falls back to overview). FR-10, FR-11.
+
+## Phase 11 — Unpaid-invoice overview, trigger vocabulary, field normalization (FR-12)
+
+- `list_unpaid_invoices`: one tool for customer + supplier unpaid invoices, typed filters (direction,
+  socid, date_from/date_to, paid), minimal output (FR-12.1). No raw sqlfilters exposed.
+- English trigger vocabulary in back-office tool descriptions (FR-12.2): unpaid/outstanding/due date,
+  URSSAF/CFE/social charges, bank statement/reconciliation, supporting document.
+- `fk_soc` → `socid` fallback normalization in all summarize helpers (FR-12.3).
+- Selftests: list_unpaid_invoices dispatch + filters, vocabulary present in descriptions, socid
+  fallback when only fk_soc is present. FR-12.
