@@ -19,6 +19,13 @@ coverage, and contributor workflows.
 
 - **Full ERP coverage** – CRUD tools for users, customers, products, invoices, proposals, orders,
   contacts, projects, and raw API access.
+- **Emailing** – Email template tools and mass-mailing (campaign) tools (Dolibarr >= 23), with a
+  GDPR/CNIL compliance reminder in the tool descriptions. Sending a campaign stays in the Dolibarr UI
+  with explicit human confirmation, and the sending traces are protected: `update_mailing` refuses a
+  campaign already sent (status 2 or 3) and `delete_mailing` refuses to delete a campaign when any target
+  was sent (target status 1, 2 or 3). `get_emailing_substitution_fields` lists the substitution tags
+  (`__EMAIL__`, `__LASTNAME__`, `__OTHER1__`..`__OTHER5__`, `__UNSUBSCRIBE__`, ...) usable in mailings
+  and templates, with a short description of each.
 - **Advanced Search** – Server-side filtering for products, customers, and projects to minimize token
   usage and costs.
 - **Async/await HTTP client** – Efficient Dolibarr API wrapper with structured error handling.

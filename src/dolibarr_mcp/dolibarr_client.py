@@ -3010,6 +3010,351 @@ class DolibarrClient:
         return await self.request("POST", f"vatpayments/{declaration_id}/payments", data=payload)
 
     # ============================================================================
+    # EMAILING (email templates & mass mailings, Dolibarr >= 23)
+    # ============================================================================
+
+    async def get_email_templates(
+        self,
+        limit: int = 100,
+        page: int = 1,
+        type_template: Optional[str] = None,
+        active: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """List email templates via ``GET /emailtemplates`` (``page`` starts at 1).
+
+        ``type_template`` (e.g. 'facture_send', 'propal_send') and ``active``
+        (0/1) filter client-side: the endpoint honors only one sqlfilters
+        condition, so combined server-side filters would silently return 0 rows.
+        """
+        params: Dict[str, Any] = {"limit": limit}
+        self._apply_page(params, page)
+        rows = await self._get_list("emailtemplates", params)
+        result: List[Dict[str, Any]] = []
+        for row in rows:
+            if type_template is not None and row.get("type_template") != type_template:
+                continue
+            if active is not None and self._to_int(row.get("active")) != int(active):
+                continue
+            result.append(row)
+        return result
+
+    async def get_email_template(
+        self,
+        template_id: Optional[int] = None,
+        label: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fetch one email template by id (``GET /emailtemplates/{id}``).
+
+        Or by exact label via ``GET /emailtemplates/label/{label}`` when only
+        ``label`` is given. One of the two is required.
+        """
+        if template_id is not None:
+            return await self.request("GET", f"emailtemplates/{template_id}")
+        if label:
+            return await self.request("GET", f"emailtemplates/label/{quote(str(label), safe='')}")
+        raise DolibarrValidationError(
+            message="template_id or label is required",
+            status_code=400,
+            response_data=self._build_validation_error(
+                endpoint="emailtemplates",
+                message="template_id or label is required",
+            ),
+        )
+
+    async def create_email_template(
+        self,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Create an email template via ``POST /emailtemplates``.
+
+        Dolibarr requires ``label``, ``topic`` and ``type_template`` (a 400
+        '<field> field missing' is returned otherwise). Other writable fields:
+        ``content`` (HTML allowed), ``lang``, ``active``, ``private``,
+        ``fk_user``, ``joinfiles``, ``position``, ``enabled``, ``module``.
+        Returns the new template id.
+        """
+        payload = self._merge_payload(data, **kwargs)
+        payload = self._validate_payload(
+            endpoint="emailtemplates",
+            payload=payload,
+            required_fields=["label", "topic", "type_template"],
+        )
+        result = await self.request("POST", "emailtemplates", data=payload)
+        return self._extract_identifier(result)
+
+    async def get_mailings(self, limit: int = 100, page: int = 1) -> List[Dict[str, Any]]:
+        """List mass mailings via ``GET /mailings`` (``page`` starts at 1)."""
+        params: Dict[str, Any] = {"limit": limit}
+        self._apply_page(params, page)
+        return await self._get_list("mailings", params)
+
+    async def get_mailing(self, mailing_id: int) -> Dict[str, Any]:
+        """Fetch one mass mailing via ``GET /mailings/{id}``."""
+        return await self.request("GET", f"mailings/{mailing_id}")
+
+    async def get_mailing_targets(self, mailing_id: int, limit: int = 100, page: int = 1) -> List[Dict[str, Any]]:
+        """List the recipients of a mass mailing via ``GET /mailings/{id}/targets``.
+
+        Target status codes: 0=not sent, 1=sent, 2=read, 3=read and unsubscribed,
+        -1=error. ``other`` holds the ';'-separated values substituted as
+        ``__OTHER1__``..``__OTHER5__`` in the mailing body.
+        """
+        params: Dict[str, Any] = {"limit": limit}
+        self._apply_page(params, page)
+        rows = await self._get_list(f"mailings/{mailing_id}/targets", params)
+        return rows
+
+    async def create_mailing(
+        self,
+        title: str,
+        subject: str,
+        body: str,
+        email_from: str,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Create a mass mailing (email campaign) via ``POST /mailings``.
+
+        The REST class checks ``title``/``sujet``/``body``, and Mailing::create()
+        also refuses to save without ``email_from`` (Dolibarr answers
+        'ErrorFieldRequired MailFrom'), so ``email_from`` is required here.
+        ``subject`` is sent as ``sujet``. Returns the new mailing id.
+
+        Dolibarr exposes no REST endpoint to send a mailing: the campaign is
+        validated then sent from the Dolibarr Mailing UI, which requires an
+        explicit human confirmation. Compliance rules (GDPR, French CPCE
+        art. L. 34-5, CNIL) apply to the recipient list.
+        """
+        payload = self._merge_payload({"title": title, "sujet": subject, "body": body, "email_from": email_from}, **kwargs)
+        payload = self._validate_payload(
+            endpoint="mailings",
+            payload=payload,
+            required_fields=["title", "sujet", "body", "email_from"],
+        )
+        result = await self.request("POST", "mailings", data=payload)
+        return self._extract_identifier(result)
+
+    async def add_mailing_target(
+        self,
+        mailing_id: int,
+        email: str,
+        lastname: Optional[str] = None,
+        firstname: Optional[str] = None,
+        other: Optional[str] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Add one recipient to a mass mailing via ``POST /mailings/{id}/createTarget``.
+
+        The REST class requires ``fk_mailing`` and ``email`` in the payload;
+        ``fk_mailing`` is injected from ``mailing_id`` to stay consistent with the
+        URL. ``lastname``/``firstname`` feed the ``__LASTNAME__``/``__FIRSTNAME__``
+        substitution variables, ``other`` is one ';'-separated string feeding
+        ``__OTHER1__``..``__OTHER5__``. Returns the new target id.
+        """
+        if not isinstance(mailing_id, int) or isinstance(mailing_id, bool) or mailing_id <= 0:
+            raise DolibarrValidationError(
+                message="mailing_id must be a positive integer",
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=f"mailings/{mailing_id}/createTarget",
+                    message="mailing_id must be a positive integer",
+                ),
+            )
+        if not email or "@" not in str(email):
+            raise DolibarrValidationError(
+                message="email must be a valid email address",
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=f"mailings/{mailing_id}/createTarget",
+                    message="email must be a valid email address",
+                ),
+            )
+        payload: Dict[str, Any] = {"fk_mailing": mailing_id, "email": str(email)}
+        if lastname:
+            payload["lastname"] = str(lastname)
+        if firstname:
+            payload["firstname"] = str(firstname)
+        if other is not None:
+            payload["other"] = str(other)
+        payload = self._merge_payload(payload, **kwargs)
+        result = await self.request("POST", f"mailings/{mailing_id}/createTarget", data=payload)
+        return self._extract_identifier(result)
+
+    def _require_positive_int_id(self, field: str, value: Any, endpoint: str) -> None:
+        """Raise a 400 DolibarrValidationError unless ``value`` is a positive integer."""
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            message = f"{field} must be a positive integer"
+            raise DolibarrValidationError(
+                message=message,
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=endpoint,
+                    message=message,
+                    invalid_fields=[{"field": field, "reason": "must be a positive integer"}],
+                ),
+            )
+
+    async def update_email_template(
+        self,
+        template_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update an email template via ``PUT /emailtemplates/{id}`` (partial update).
+
+        Dolibarr fetches the template first and applies only the given fields,
+        so unspecified fields keep their value. The fields ``id`` and ``datec``
+        are refused by Dolibarr, and a non-admin user can only update templates
+        they own (``fk_user`` check). Returns the updated template.
+        """
+        self._require_positive_int_id("template_id", template_id, endpoint=f"emailtemplates/{template_id}")
+        payload = self._merge_payload(data, **kwargs)
+        for forbidden in ("id", "datec"):
+            if forbidden in payload:
+                message = f"field '{forbidden}' cannot be updated (refused by Dolibarr)"
+                raise DolibarrValidationError(
+                    message=message,
+                    status_code=400,
+                    response_data=self._build_validation_error(
+                        endpoint=f"emailtemplates/{template_id}",
+                        message=message,
+                        invalid_fields=[{"field": forbidden, "reason": "not updatable"}],
+                    ),
+                )
+        if not payload:
+            message = "at least one field to update is required"
+            raise DolibarrValidationError(
+                message=message,
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=f"emailtemplates/{template_id}",
+                    message=message,
+                ),
+            )
+        return await self.request("PUT", f"emailtemplates/{template_id}", data=payload)
+
+    async def delete_email_template(self, template_id: int) -> Dict[str, Any]:
+        """Delete an email template via ``DELETE /emailtemplates/{id}``.
+
+        A non-admin user can only delete templates they own (``fk_user`` check).
+        Deleting a template never touches sent mailings or their recipient traces.
+        """
+        self._require_positive_int_id("template_id", template_id, endpoint=f"emailtemplates/{template_id}")
+        return await self.request("DELETE", f"emailtemplates/{template_id}")
+
+    async def update_mailing(
+        self,
+        mailing_id: int,
+        title: Optional[str] = None,
+        subject: Optional[str] = None,
+        body: Optional[str] = None,
+        email_from: Optional[str] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update a mass mailing via ``PUT /mailings/{id}`` (partial update).
+
+        Dolibarr fetches the campaign first and applies only the given fields
+        (``subject`` is sent as ``sujet``), so unspecified fields keep their
+        value. Refuses a campaign that was already sent (status 2=sent
+        partially, 3=sent completely): the record of what was sent must stay
+        authentic. Returns the updated mailing.
+        """
+        self._require_positive_int_id("mailing_id", mailing_id, endpoint=f"mailings/{mailing_id}")
+        payload: Dict[str, Any] = {}
+        if title is not None:
+            payload["title"] = title
+        if subject is not None:
+            payload["sujet"] = subject
+        if body is not None:
+            payload["body"] = body
+        if email_from is not None:
+            payload["email_from"] = email_from
+        payload = self._merge_payload(payload, **kwargs)
+        if not payload:
+            message = "at least one field to update is required"
+            raise DolibarrValidationError(
+                message=message,
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=f"mailings/{mailing_id}",
+                    message=message,
+                ),
+            )
+        current = await self.request("GET", f"mailings/{mailing_id}")
+        status = self._to_int(current.get("status", current.get("statut")))
+        if status in (2, 3):
+            message = (
+                f"mailing {mailing_id} was already sent (status {status}: 2=sent partially, "
+                "3=sent completely) and cannot be edited: the record of what was sent must "
+                "stay authentic"
+            )
+            raise DolibarrValidationError(
+                message=message,
+                status_code=409,
+                response_data=self._build_validation_error(
+                    endpoint=f"mailings/{mailing_id}",
+                    message=message,
+                    status=409,
+                ),
+            )
+        return await self.request("PUT", f"mailings/{mailing_id}", data=payload)
+
+    async def delete_mailing(self, mailing_id: int) -> Dict[str, Any]:
+        """Delete a mass mailing via ``DELETE /mailings/{id}``.
+
+        Refuses a campaign that was already sent (status 2 or 3), or one that
+        has any recipient with a sent trace (target status 1=sent, 2=read,
+        3=read and unsubscribed): traces of already-sent mailings are never
+        deleted, and Dolibarr would delete the recipients along with the
+        campaign. A draft or validated campaign whose recipients were all
+        unsent (status 0 or -1) can be deleted.
+        """
+        self._require_positive_int_id("mailing_id", mailing_id, endpoint=f"mailings/{mailing_id}")
+        current = await self.request("GET", f"mailings/{mailing_id}")
+        status = self._to_int(current.get("status", current.get("statut")))
+        if status in (2, 3):
+            message = (
+                f"mailing {mailing_id} was already sent (status {status}) and cannot be deleted: "
+                "traces of already-sent mailings are preserved (archive it from the Dolibarr "
+                "Mailing UI instead)"
+            )
+            raise DolibarrValidationError(
+                message=message,
+                status_code=409,
+                response_data=self._build_validation_error(
+                    endpoint=f"mailings/{mailing_id}",
+                    message=message,
+                    status=409,
+                ),
+            )
+        # A sent campaign can be reset to draft in Dolibarr while its recipients
+        # keep their sent status, so the recipients are scanned too.
+        page = 1
+        while True:
+            rows = await self.get_mailing_targets(mailing_id, limit=100, page=page)
+            for row in rows:
+                target_status = self._to_int(row.get("statut", row.get("status")))
+                if target_status in (1, 2, 3):
+                    message = (
+                        f"mailing {mailing_id} has recipient(s) with a sent trace (target status "
+                        f"{target_status}: 1=sent, 2=read, 3=read and unsubscribed) and cannot be "
+                        "deleted: traces of already-sent mailings are preserved"
+                    )
+                    raise DolibarrValidationError(
+                        message=message,
+                        status_code=409,
+                        response_data=self._build_validation_error(
+                            endpoint=f"mailings/{mailing_id}",
+                            message=message,
+                            status=409,
+                        ),
+                    )
+            if len(rows) < 100:
+                break
+            page += 1
+        return await self.request("DELETE", f"mailings/{mailing_id}")
+
+    # ============================================================================
     # RAW API CALL
     # ============================================================================
 

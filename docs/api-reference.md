@@ -32,6 +32,7 @@ scope that the sibling `prestashop-mcp` project implements for PrestaShop.
 | Supplier recurring invoice templates | `supplierinvoices/templates` (would-be route; absent in stock Dolibarr — structured error with UI pointer on 404/501) | `get_supplier_invoice_templates`, `get_supplier_invoice_template`, `update_supplier_invoice_template`, `update_supplier_invoice_template_line`                                                                                                                                                    |
 | Raw passthrough                      | Any relative path                                                                                                     | `dolibarr_raw_api` tool for quick tests (disabled unless `MCP_ENABLE_RAW_API=true`)                                                                                                                                                                                                               |
 | Proposals                            | `/proposals`                                                                                                          | `get_proposals`, `create_proposal`, `add_proposal_line`, `update_proposal_line`, `validate_proposal` and CRUD helpers                                                                                                                                                                             |
+| Emailing (Dolibarr >= 23)            | `/emailtemplates`, `/mailings`                                                                                        | `get_email_templates`, `get_email_template`, `create_email_template`, `get_mailings`, `get_mailing`, `get_mailing_targets`, `create_mailing`, `add_mailing_target`, `update_email_template`, `delete_email_template`, `update_mailing`, `delete_mailing`, `get_emailing_substitution_fields`      |
 
 Every endpoint supports create, read, update and delete operations unless noted otherwise. The Dolibarr
 instance that informed this reference currently contains live data for users, third parties and contacts;
@@ -184,3 +185,51 @@ internal numeric row id. Note these endpoint specifics:
   is given it is resolved to the `track_id` via `GET /tickets/ref/{ref}` first.
 - **Update** – `update_ticket` calls `PUT /tickets/{id}`. This endpoint only accepts the numeric id, so
   when only a `ref` is supplied the tool resolves it to the internal id first.
+
+## Emailing
+
+Email templates and mass mailings (Dolibarr >= 23; both endpoints are probed and the tools are hidden
+when the instance does not expose them, e.g. on Dolibarr 21):
+
+- **Templates** – `create_email_template` calls `POST /emailtemplates`; Dolibarr requires `label`,
+  `topic` and `type_template`. `get_email_template` fetches by id (`GET /emailtemplates/{id}`) or by
+  exact label (`GET /emailtemplates/label/{label}`). `get_email_templates` lists, with client-side
+  `type_template`/`active` filters.
+- **Mailings** – `create_mailing` calls `POST /mailings`; Dolibarr requires `title`, `sujet` (the tool
+  takes `subject`), `body` AND `email_from` (`Mailing::create()` answers `ErrorFieldRequired MailFrom`
+  without a sender). `add_mailing_target` calls `POST /mailings/{id}/createTarget` and injects
+  `fk_mailing` from the URL id; `lastname`/`firstname` feed `__LASTNAME__`/`__FIRSTNAME__`, `other` is
+  one `;`-separated string feeding `__OTHER1__`..`__OTHER5__`. `get_mailing_targets` lists the
+  recipients; target status: `0`=not sent, `1`=sent, `2`=read, `3`=read and unsubscribed, `-1`=error.
+- **Update & delete** – `update_email_template` calls `PUT /emailtemplates/{id}` (the server merges the
+  given fields into the fetched template; `id` and `datec` are refused) and `delete_email_template` calls
+  `DELETE /emailtemplates/{id}` (a non-admin user only updates/deletes own templates). `update_mailing`
+  calls `PUT /mailings/{id}` (the tool takes `subject`, sent as `sujet`) and refuses a campaign already
+  sent (campaign status 2 or 3). `delete_mailing` calls `DELETE /mailings/{id}`: Dolibarr removes the
+  campaign AND its recipients (`Mailing::delete_targets`) with no server-side guard, so the client
+  protects the sending traces and refuses the deletion when the campaign status is 2 or 3 or when any
+  target was sent (target status 1, 2 or 3, all pages scanned). Already-sent traces are never deleted
+  through the tools.
+- **Substitution fields** – `get_emailing_substitution_fields` is a static reference (no Dolibarr call,
+  always listed): it returns the substitution tags with a short description of each. `context=mailing`
+  covers the per-recipient tags resolved when the campaign is sent from the Dolibarr UI (`__EMAIL__`,
+  `__LASTNAME__`, `__FIRSTNAME__`, `__MAILTOEMAIL__`, `__OTHER1__`..`__OTHER5__` fed by the `other`
+  parameter of `add_mailing_target`, `__ID__`, `__THIRDPARTY_CUSTOMER_CODE__`, the
+  `__UNSUBSCRIBE__`/`__UNSUBSCRIBE_URL__` links and the `__CHECK_READ__` pixel) plus the sending user and
+  company tags; `context=email_template` covers the tags resolved when Dolibarr sends a template (sending
+  user, company, object, thirdparty and module tags). Without `context` both catalogues are returned. The
+  catalogue is built from the Dolibarr source: the enabled modules and the instance version decide which
+  tags are actually resolved.
+- **Sending** – Dolibarr exposes no REST endpoint to send a mailing. A campaign created via
+  `create_mailing` stays a draft; it must be validated and sent from the Dolibarr Mailing UI, which
+  requires an explicit human confirmation. Use `get_mailing_targets` to review the recipient list before
+  sending and to build the post-send report (sent / failed / unsubscribed / invalid).
+- **Compliance** – email prospecting is regulated. Under French law (CPCE art. L. 34-5), direct marketing
+  email to a personal mailbox requires prior consent; B2B prospecting is tolerated only toward generic
+  professional addresses (a shared or role-based company address) after informing the recipient, and
+  every message must identify the sender and offer a working opt-out. Under GDPR (Regulation (EU)
+  2016/679) the sending needs a lawful basis (art. 6(1)(f)), recipients must be informed (art. 13), and
+  every objection must be honored immediately and durably (art. 21(2)). Never build a recipient list from
+  personal mailboxes (`prenom.nom@...`): the CNIL treats them as personal data regardless of the domain —
+  a gmail, hotmail or orange address is not indicative of a personal mailbox, many companies use such
+  domains for their company address. The tool descriptions carry this reminder.

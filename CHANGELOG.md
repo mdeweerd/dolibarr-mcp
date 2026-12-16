@@ -20,6 +20,34 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   `validate_proposal`. Dates are given as `YYYY-MM-DD`; `update_proposal` keeps the validity period,
   which Dolibarr otherwise resets to its default on every header update.
 
+- Emailing tools (email templates & mass mailings, Dolibarr >= 23, both endpoints probed and hidden when
+  absent): `get_email_templates`, `get_email_template` (by id or exact label), `create_email_template`
+  (Dolibarr requires `label`, `topic`, `type_template`), `update_email_template`
+  (`PUT /emailtemplates/{id}` merges the given fields server side; `id` and `datec` are refused),
+  `delete_email_template` (`DELETE /emailtemplates/{id}`; a non-admin user only updates/deletes own
+  templates), `get_mailings`, `get_mailing`, `get_mailing_targets` (status 0=not sent, 1=sent, 2=read,
+  3=read and unsubscribed, -1=error), `create_mailing` (Dolibarr requires `title`, `sujet`, `body` AND
+  `email_from` - `Mailing::create()` answers `ErrorFieldRequired MailFrom` without a sender),
+  `update_mailing` (`PUT /mailings/{id}`, `subject` sent as `sujet`; a campaign already sent, status 2 or
+  3, is refused), `delete_mailing` (`DELETE /mailings/{id}`, which in Dolibarr also removes the
+  recipients: `Mailing::delete_targets`; the client protects the sending traces and refuses the deletion
+  when the campaign status is 2 or 3 or any target was sent, target status 1, 2 or 3, all pages scanned,
+  so already-sent traces are never deleted) and `add_mailing_target` (`POST /mailings/{id}/createTarget`,
+  `fk_mailing` injected to match the URL; `lastname`/`firstname` feed `__LASTNAME__`/`__FIRSTNAME__`,
+  `other` is one `;`-separated string feeding `__OTHER1__`..`__OTHER5__`) and
+  `get_emailing_substitution_fields` (static reference of the substitution tags with a short description
+  of each: `mailing` context covers `__EMAIL__`, `__LASTNAME__`, `__FIRSTNAME__`, `__MAILTOEMAIL__`,
+  `__OTHER1__`..`__OTHER5__`, `__ID__`, `__THIRDPARTY_CUSTOMER_CODE__`, the
+  `__UNSUBSCRIBE__`/`__UNSUBSCRIBE_URL__` links, the `__CHECK_READ__` pixel and the sending user/company
+  tags; `email_template` context covers the sending user, company, object, thirdparty and module tags; no
+  Dolibarr call, always listed). Dolibarr exposes no REST endpoint to send a mailing: the campaign is
+  validated and sent from the Dolibarr Mailing UI with explicit human confirmation. The create/add/update
+  tool descriptions carry a compliance reminder (GDPR (EU) 2016/679 art. 6(1)(f)/13/21(2); French CPCE
+  art. L. 34-5, Legifrance LEGIARTI000042155961; CNIL prospection-commerciale doctrine): B2B email
+  prospecting is tolerated only toward generic professional addresses, personal mailboxes require prior
+  consent, and every opt-out must be honored immediately and durably. Integration tests skip on Dolibarr
+  21 (no API classes).
+
 - New `pay_vat` tool: records a VAT (CA3) payment via the REST API only,
   `POST /vatpayments/{declaration_id}/payments` (Dolibarr >= 25, PR #39088 + #40767). The tool is only
   listed when the server actually exposes the `/vatpayments` route (probed once and cached); on Dolibarr

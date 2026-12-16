@@ -122,6 +122,12 @@ _SERVER_DOCS = {
         "supplier_invoices": "get_supplier_invoices, create_supplier_invoice, supplier invoice lines/validate/pay, supplier invoice templates",
         "bank": "get_bank_accounts, get_bank_lines, get_bank_line_links, create_bank_line",
         "social_contributions": "get_social_contributions, create/update_social_contribution, add_social_contribution_payment (skipped when the instance lacks the endpoint)",
+        "emailing": (
+            "get_email_templates, get_email_template, create_email_template, update_email_template, "
+            "delete_email_template, get_mailings, get_mailing, get_mailing_targets, create_mailing, "
+            "add_mailing_target, update_mailing, delete_mailing (skipped when the instance lacks the "
+            "endpoints, Dolibarr >= 23), get_emailing_substitution_fields (static, no Dolibarr call)"
+        ),
         "interventions": "get_interventions (ref filter), get_intervention, create_intervention, add_intervention_line",
         "agenda": "create_agenda_event, get_agenda_event",
         "dictionaries": "get_dictionary (payment_types, event_types, ...)",
@@ -156,6 +162,16 @@ _SERVER_DOCS = {
         'so a query like "ACME (SARL)" must never reach it raw.',
         "To review all third parties page by page, use get_customers with sort_by='id', sort_order='asc', "
         "limit/page and a fields projection — no raw API pagination needed.",
+        "Emailing: Dolibarr exposes no REST endpoint to send a mass mailing — a mailing created via "
+        "create_mailing stays a draft; validate and send it from the Dolibarr Mailing UI with explicit "
+        "human confirmation. Email prospecting is regulated: see the compliance note in the emailing tool "
+        "descriptions (GDPR art. 6(1)(f)/13/21(2), French CPCE art. L. 34-5, CNIL rules).",
+        "delete_mailing refuses a campaign with a sending trace (status 2/3 or any target status 1/2/3): "
+        "traces of already-sent mailings are never deleted; update_mailing refuses an already-sent "
+        "campaign too, so the record of what was sent stays authentic.",
+        "get_emailing_substitution_fields documents the substitution tags (__EMAIL__, __LASTNAME__, "
+        "__OTHER1__..__OTHER5__, __UNSUBSCRIBE__, ...) usable in mailings and email templates: static "
+        "catalogue built from the Dolibarr source, no instance call.",
     ],
 }
 INVOICE_SORT_FIELDS = {"date": "t.datef", "ref": "t.ref", "id": "t.rowid"}
@@ -463,6 +479,327 @@ SOCIAL_CONTRIBUTION_TOOLS = frozenset(
     }
 )
 
+EMAIL_TEMPLATE_TOOLS = frozenset(
+    {
+        "get_email_templates",
+        "get_email_template",
+        "create_email_template",
+        "update_email_template",
+        "delete_email_template",
+    }
+)
+
+MAILING_TOOLS = frozenset(
+    {
+        "get_mailings",
+        "get_mailing",
+        "get_mailing_targets",
+        "create_mailing",
+        "add_mailing_target",
+        "update_mailing",
+        "delete_mailing",
+    }
+)
+
+# Short compliance pointer used in the read-only emailing tool descriptions.
+_EMAILING_COMPLIANCE_SHORT = (
+    "Compliance: email prospecting is regulated (GDPR (EU) 2016/679 art. 6(1)(f)/13/21(2); French CPCE "
+    "art. L. 34-5; CNIL B2B rules) — see the full note in create_mailing/add_mailing_target before "
+    "building a recipient list."
+)
+
+# Compliance reminder appended to the emailing tool descriptions. Verified references:
+# - CPCE art. L. 34-5 (Legifrance LEGIARTI000042155961): opt-in for direct marketing
+#   to a personal mailbox, prior information + opt-out tolerated toward generic
+#   professional (B2B) addresses.
+# - GDPR (Regulation (EU) 2016/679): lawful basis art. 6(1)(f) (legitimate interest,
+#   B2B), information of the data subject art. 13, right to object art. 21(2)
+#   (opt-out honored immediately and durably).
+# - CNIL doctrine on email prospecting (B2C vs B2B).
+_EMAILING_COMPLIANCE = (
+    "COMPLIANCE (email prospecting is regulated): under French law (CPCE art. L. 34-5, "
+    "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000042155961), direct marketing email to a "
+    "personal mailbox requires prior consent; B2B prospecting is tolerated only toward generic "
+    "professional addresses (a shared or role-based company address) after informing the recipient, and "
+    "every message must identify the sender and offer a working opt-out. Under GDPR (Regulation (EU) "
+    "2016/679) the sending must rest on a lawful basis (art. 6(1)(f) legitimate interest for B2B), "
+    "recipients must be informed of the processing and their rights (art. 13), and every objection must "
+    "be honored immediately and durably (art. 21(2)). Never build a recipient list from personal "
+    "mailboxes (prenom.nom@...): the CNIL treats them as personal data regardless of the domain "
+    "(https://www.cnil.fr/fr/la-prospection-commerciale-par-courrier-electronique-sms-mms-et-automate-dappel). "
+    "Sending is NOT exposed via this API: Dolibarr has no REST endpoint to send a mailing, so the campaign "
+    "is sent from the Dolibarr UI, which requires explicit human confirmation."
+)
+
+# Static catalogue of the substitution tags usable in the emailing tools, built from the
+# Dolibarr 24.0.4 source. The "mailing" recipient and tracking tags are resolved per target
+# by htdocs/comm/mailing/card.php when the campaign is sent from the Dolibarr UI
+# (mailing-send.php manages the same tags); every other tag comes from
+# getCommonSubstitutionArray() (htdocs/core/lib/functions.lib.php). The email_template
+# "object" tags depend on the record the template is sent with (its type_template) and on
+# the enabled modules: a tag that does not apply stays unreplaced in the sent message.
+# get_emailing_substitution_fields returns this catalogue without calling Dolibarr.
+_SUBSTITUTION_USER_FIELDS = [
+    {
+        "tag": "__SENDEREMAIL_SIGNATURE__",
+        "description": "Signature of the sender profile (falls back to the sending user signature)",
+    },
+    {"tag": "__USER_SIGNATURE__", "description": "Signature of the sending user"},
+    {"tag": "__USER_ID__", "description": "Id of the sending user"},
+    {"tag": "__USER_LOGIN__", "description": "Login of the sending user"},
+    {"tag": "__USER_EMAIL__", "description": "Email of the sending user"},
+    {"tag": "__USER_PHONE__", "description": "Office phone of the sending user"},
+    {"tag": "__USER_PHONEPRO__", "description": "Mobile phone of the sending user (user_mobile)"},
+    {"tag": "__USER_PHONEMOBILE__", "description": "Personal mobile phone of the sending user"},
+    {"tag": "__USER_FAX__", "description": "Fax of the sending user"},
+    {"tag": "__USER_LASTNAME__", "description": "Last name of the sending user"},
+    {"tag": "__USER_FIRSTNAME__", "description": "First name of the sending user"},
+    {"tag": "__USER_FULLNAME__", "description": "Full name of the sending user"},
+    {"tag": "__USER_SUPERVISOR_ID__", "description": "Id of the supervisor of the sending user (0 when none)"},
+    {"tag": "__USER_JOB__", "description": "Job position of the sending user"},
+    {"tag": "__USER_REMOTE_IP__", "description": "IP address the sending user connects from"},
+    {"tag": "__USER_VCARD_URL__", "description": "Link to the vCard of the sending user"},
+]
+_SUBSTITUTION_MYCOMPANY_FIELDS = [
+    {"tag": "__MYCOMPANY_NAME__", "description": "Name of the company"},
+    {"tag": "__MYCOMPANY_EMAIL__", "description": "Email of the company"},
+    {"tag": "__MYCOMPANY_URL__", "description": "Website of the company"},
+    {"tag": "__MYCOMPANY_PHONE__", "description": "Phone of the company"},
+    {"tag": "__MYCOMPANY_PHONEMOBILE__", "description": "Mobile phone of the company"},
+    {"tag": "__MYCOMPANY_FAX__", "description": "Fax of the company"},
+    {"tag": "__MYCOMPANY_PROFID1__", "description": "First professional id of the company (idprof1)"},
+    {"tag": "__MYCOMPANY_PROFID2__", "description": "Second professional id of the company (idprof2)"},
+    {"tag": "__MYCOMPANY_PROFID3__", "description": "Third professional id of the company (idprof3)"},
+    {"tag": "__MYCOMPANY_PROFID4__", "description": "Fourth professional id of the company (idprof4)"},
+    {"tag": "__MYCOMPANY_PROFID5__", "description": "Fifth professional id of the company (idprof5)"},
+    {"tag": "__MYCOMPANY_PROFID6__", "description": "Sixth professional id of the company (idprof6)"},
+    {"tag": "__MYCOMPANY_PROFID7__", "description": "Seventh professional id of the company (idprof7)"},
+    {"tag": "__MYCOMPANY_PROFID8__", "description": "Eighth professional id of the company (idprof8)"},
+    {"tag": "__MYCOMPANY_PROFID9__", "description": "Ninth professional id of the company (idprof9)"},
+    {"tag": "__MYCOMPANY_PROFID10__", "description": "Tenth professional id of the company (idprof10)"},
+    {"tag": "__MYCOMPANY_CAPITAL__", "description": "Capital of the company"},
+    {"tag": "__MYCOMPANY_FULLADDRESS__", "description": "Full postal address of the company"},
+    {"tag": "__MYCOMPANY_ADDRESS__", "description": "Street address of the company"},
+    {"tag": "__MYCOMPANY_VATNUMBER__", "description": "VAT number of the company"},
+    {"tag": "__MYCOMPANY_ZIP__", "description": "Zip of the company"},
+    {"tag": "__MYCOMPANY_TOWN__", "description": "Town of the company"},
+    {"tag": "__MYCOMPANY_STATE__", "description": "State of the company"},
+    {"tag": "__MYCOMPANY_COUNTRY__", "description": "Country label of the company"},
+    {"tag": "__MYCOMPANY_COUNTRY_ID__", "description": "Country id of the company"},
+    {"tag": "__MYCOMPANY_COUNTRY_CODE__", "description": "Country code of the company"},
+    {"tag": "__MYCOMPANY_CURRENCY_CODE__", "description": "Currency code of the company"},
+]
+_EMAILING_SUBSTITUTION_CATALOG = {
+    "mailing": {
+        "summary": (
+            "Tags resolved in the subject and body of a mass mailing when the campaign is sent from "
+            "the Dolibarr Mailing UI. Recipient tags are resolved for each target at sending time; "
+            "a tag that does not apply stays unreplaced in the sent message."
+        ),
+        "groups": [
+            {
+                "group": "recipient",
+                "description": "Resolved from each target of the campaign.",
+                "fields": [
+                    {"tag": "__EMAIL__", "description": "Email of the target", "value_source": "add_mailing_target email"},
+                    {
+                        "tag": "__LASTNAME__",
+                        "description": "Last name of the target",
+                        "value_source": "add_mailing_target lastname",
+                    },
+                    {
+                        "tag": "__FIRSTNAME__",
+                        "description": "First name of the target",
+                        "value_source": "add_mailing_target firstname",
+                    },
+                    {"tag": "__MAILTOEMAIL__", "description": "mailto: HTML link built from the target email"},
+                    {
+                        "tag": "__OTHER1__",
+                        "description": "First extra value of the target (other split on ';', KEY=VALUE keeps VALUE)",
+                        "value_source": "add_mailing_target other",
+                    },
+                    {
+                        "tag": "__OTHER2__",
+                        "description": "Second extra value of the target (other split on ';', KEY=VALUE keeps VALUE)",
+                        "value_source": "add_mailing_target other",
+                    },
+                    {
+                        "tag": "__OTHER3__",
+                        "description": "Third extra value of the target (other split on ';', KEY=VALUE keeps VALUE)",
+                        "value_source": "add_mailing_target other",
+                    },
+                    {
+                        "tag": "__OTHER4__",
+                        "description": "Fourth extra value of the target (other split on ';', KEY=VALUE keeps VALUE)",
+                        "value_source": "add_mailing_target other",
+                    },
+                    {
+                        "tag": "__OTHER5__",
+                        "description": "Fifth extra value of the target (other split on ';', KEY=VALUE keeps VALUE)",
+                        "value_source": "add_mailing_target other",
+                    },
+                    {
+                        "tag": "__ID__",
+                        "description": "Id of the record the target was created from (thirdparty, contact, member), empty without source",
+                    },
+                    {
+                        "tag": "__THIRDPARTY_CUSTOMER_CODE__",
+                        "description": "Customer code when the target was created from a thirdparty, empty otherwise",
+                    },
+                ],
+            },
+            {
+                "group": "tracking",
+                "description": "Links and pixel appended by Dolibarr at sending time.",
+                "fields": [
+                    {"tag": "__UNSUBSCRIBE__", "description": "Unsubscribe HTML link of the target (public emailing page)"},
+                    {
+                        "tag": "__UNSUBSCRIBE_URL__",
+                        "description": "Raw unsubscribe URL of the target (also added to the List-Unsubscribe header)",
+                    },
+                    {"tag": "__CHECK_READ__", "description": "Invisible 1x1 pixel counting the opens of the message"},
+                ],
+            },
+            {
+                "group": "sending user",
+                "description": "Resolved from the Dolibarr user who sends the campaign.",
+                "fields": _SUBSTITUTION_USER_FIELDS,
+            },
+            {
+                "group": "company",
+                "description": "Resolved from the Dolibarr company record (MyCompany setup).",
+                "fields": _SUBSTITUTION_MYCOMPANY_FIELDS,
+            },
+        ],
+    },
+    "email_template": {
+        "summary": (
+            "Tags resolved in the topic and content of an email template (c_email_templates) when "
+            "Dolibarr sends it, for example when sending a document by email. The sending user and "
+            "company groups are always resolved; the object tags depend on the record the template "
+            "is sent with (its type_template) and on the enabled modules, so a tag that does not "
+            "apply stays unreplaced in the sent message."
+        ),
+        "groups": [
+            {
+                "group": "sending user",
+                "description": "Resolved from the Dolibarr user who sends the message.",
+                "fields": _SUBSTITUTION_USER_FIELDS,
+            },
+            {
+                "group": "company",
+                "description": "Resolved from the Dolibarr company record (MyCompany setup).",
+                "fields": _SUBSTITUTION_MYCOMPANY_FIELDS,
+            },
+            {
+                "group": "object",
+                "description": "Resolved from the record the template is sent with (its type_template).",
+                "fields": [
+                    {"tag": "__ID__", "description": "Id of the record"},
+                    {"tag": "__REF__", "description": "Reference of the record"},
+                    {"tag": "__NEWREF__", "description": "New reference of the record (when renumbering)"},
+                    {"tag": "__LABEL__", "description": "Label (or title) of the record"},
+                    {"tag": "__REF_CLIENT__", "description": "Customer reference of the record"},
+                    {"tag": "__REF_SUPPLIER__", "description": "Supplier reference of the record"},
+                    {"tag": "__NOTE_PUBLIC__", "description": "Public note of the record"},
+                    {"tag": "__NOTE_PRIVATE__", "description": "Private note of the record"},
+                    {
+                        "tag": "__EXTRAFIELD_XXX__",
+                        "description": "Extrafield value of the record, XXX replaced with the extrafield name",
+                    },
+                ],
+            },
+            {
+                "group": "thirdparty",
+                "description": "Resolved from the thirdparty linked to the record.",
+                "fields": [
+                    {"tag": "__THIRDPARTY_ID__", "description": "Id of the thirdparty"},
+                    {"tag": "__THIRDPARTY_NAME__", "description": "Name of the thirdparty"},
+                    {"tag": "__THIRDPARTY_NAME_ALIAS__", "description": "Name alias of the thirdparty"},
+                    {"tag": "__THIRDPARTY_CODE_CLIENT__", "description": "Customer code of the thirdparty"},
+                    {"tag": "__THIRDPARTY_CODE_FOURNISSEUR__", "description": "Supplier code of the thirdparty"},
+                    {"tag": "__THIRDPARTY_EMAIL__", "description": "Email of the thirdparty"},
+                    {"tag": "__THIRDPARTY_EMAIL_URLENCODED__", "description": "Email of the thirdparty, URL encoded"},
+                    {"tag": "__THIRDPARTY_URL__", "description": "Website of the thirdparty"},
+                    {"tag": "__THIRDPARTY_URL_URLENCODED__", "description": "Website of the thirdparty, URL encoded"},
+                    {"tag": "__THIRDPARTY_PHONE__", "description": "Phone of the thirdparty"},
+                    {"tag": "__THIRDPARTY_FAX__", "description": "Fax of the thirdparty"},
+                    {"tag": "__THIRDPARTY_ADDRESS__", "description": "Street address of the thirdparty"},
+                    {"tag": "__THIRDPARTY_ZIP__", "description": "Zip of the thirdparty"},
+                    {"tag": "__THIRDPARTY_TOWN__", "description": "Town of the thirdparty"},
+                    {"tag": "__THIRDPARTY_STATE__", "description": "State of the thirdparty"},
+                    {"tag": "__THIRDPARTY_IDPROF1__", "description": "First professional id of the thirdparty (idprof1)"},
+                    {"tag": "__THIRDPARTY_IDPROF2__", "description": "Second professional id of the thirdparty (idprof2)"},
+                    {"tag": "__THIRDPARTY_IDPROF3__", "description": "Third professional id of the thirdparty (idprof3)"},
+                    {"tag": "__THIRDPARTY_IDPROF4__", "description": "Fourth professional id of the thirdparty (idprof4)"},
+                    {"tag": "__THIRDPARTY_IDPROF5__", "description": "Fifth professional id of the thirdparty (idprof5)"},
+                    {"tag": "__THIRDPARTY_IDPROF6__", "description": "Sixth professional id of the thirdparty (idprof6)"},
+                    {"tag": "__THIRDPARTY_IDPROF7__", "description": "Seventh professional id of the thirdparty (idprof7)"},
+                    {"tag": "__THIRDPARTY_IDPROF8__", "description": "Eighth professional id of the thirdparty (idprof8)"},
+                    {"tag": "__THIRDPARTY_IDPROF9__", "description": "Ninth professional id of the thirdparty (idprof9)"},
+                    {"tag": "__THIRDPARTY_IDPROF10__", "description": "Tenth professional id of the thirdparty (idprof10)"},
+                    {"tag": "__THIRDPARTY_TVAINTRA__", "description": "Intracom VAT number of the thirdparty"},
+                    {"tag": "__THIRDPARTY_NOTE_PUBLIC__", "description": "Public note of the thirdparty"},
+                    {"tag": "__THIRDPARTY_NOTE_PRIVATE__", "description": "Private note of the thirdparty"},
+                ],
+            },
+            {
+                "group": "module",
+                "description": "Resolved only when the module is enabled and the record type matches (other module tags exist in the Dolibarr source).",
+                "fields": [
+                    {"tag": "__PROJECT_ID__", "description": "Id of the project linked to the record (module Project)"},
+                    {"tag": "__PROJECT_REF__", "description": "Reference of the project linked to the record (module Project)"},
+                    {"tag": "__PROJECT_NAME__", "description": "Name of the project linked to the record (module Project)"},
+                    {"tag": "__MEMBER_ID__", "description": "Id of the member (module Membership)"},
+                    {"tag": "__MEMBER_TITLE__", "description": "Civility of the member (module Membership)"},
+                    {"tag": "__MEMBER_FIRSTNAME__", "description": "First name of the member (module Membership)"},
+                    {"tag": "__MEMBER_LASTNAME__", "description": "Last name of the member (module Membership)"},
+                    {"tag": "__MEMBER_FULLNAME__", "description": "Full name of the member (module Membership)"},
+                    {"tag": "__MEMBER_COMPANY__", "description": "Company of the member (module Membership)"},
+                    {"tag": "__MEMBER_ADDRESS__", "description": "Address of the member (module Membership)"},
+                    {
+                        "tag": "__MEMBER_USER_LOGIN_INFORMATION__",
+                        "description": "Login and password of the member portal account (module Membership)",
+                    },
+                    {"tag": "__ONLINE_PAYMENT_URL__", "description": "URL to pay the record online (module OnlinePayment)"},
+                    {
+                        "tag": "__ONLINE_PAYMENT_TEXT_AND_URL__",
+                        "description": "Text and URL to pay the record online (module OnlinePayment)",
+                    },
+                    {
+                        "tag": "__DIRECTDOWNLOAD_URL_PROPOSAL__",
+                        "description": "Direct download link of the proposal (module DocumentGeneration)",
+                    },
+                    {
+                        "tag": "__DIRECTDOWNLOAD_URL_ORDER__",
+                        "description": "Direct download link of the customer order (module DocumentGeneration)",
+                    },
+                    {
+                        "tag": "__DIRECTDOWNLOAD_URL_INVOICE__",
+                        "description": "Direct download link of the invoice (module DocumentGeneration)",
+                    },
+                    {
+                        "tag": "__DIRECTDOWNLOAD_URL_CONTRACT__",
+                        "description": "Direct download link of the contract (module DocumentGeneration)",
+                    },
+                    {
+                        "tag": "__DIRECTDOWNLOAD_URL_SUPPLIER_PROPOSAL__",
+                        "description": "Direct download link of the supplier proposal (module DocumentGeneration)",
+                    },
+                    {
+                        "tag": "__DIRECTDOWNLOAD_URL_SUPPLIER_ORDER__",
+                        "description": "Direct download link of the supplier order (module DocumentGeneration)",
+                    },
+                    {
+                        "tag": "__DIRECTDOWNLOAD_URL_SUPPLIER_INVOICE__",
+                        "description": "Direct download link of the supplier invoice (module DocumentGeneration)",
+                    },
+                ],
+            },
+        ],
+    },
+}
+
 # Probe results are cached for 6 hours: endpoint -> (monotonic timestamp, available).
 CAPABILITY_CACHE_TTL_SECONDS = 6 * 3600
 _capability_cache: dict[str, tuple[float, bool]] = {}
@@ -509,6 +846,10 @@ async def handle_list_tools(request: ListToolsRequest):
         tools = [tool for tool in tools if tool.name not in SOCIAL_CONTRIBUTION_TOOLS]
     if not await _endpoint_available("vatpayments", no_cache=no_cache):
         tools = [tool for tool in tools if tool.name not in VAT_PAYMENT_TOOLS]
+    if not await _endpoint_available("emailtemplates", no_cache=no_cache):
+        tools = [tool for tool in tools if tool.name not in EMAIL_TEMPLATE_TOOLS]
+    if not await _endpoint_available("mailings", no_cache=no_cache):
+        tools = [tool for tool in tools if tool.name not in MAILING_TOOLS]
     return tools
 
 
@@ -3401,6 +3742,309 @@ def _all_tools():
                 "additionalProperties": False,
             },
         ),
+        # Emailing (email templates & mass mailings, Dolibarr >= 23)
+        Tool(
+            name="get_email_templates",
+            description=(
+                "List email templates (GET /emailtemplates, Dolibarr >= 23). Optional client-side filters: "
+                "type_template (e.g. 'facture_send', 'propal_send'), active (0/1). Inventory existing templates "
+                "before creating a new one. " + _EMAILING_COMPLIANCE_SHORT
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "default": 100, "description": "Page size"},
+                    "page": {"type": "integer", "default": 1, "description": "Page number, starts at 1"},
+                    "type_template": {"type": "string", "description": "Filter by template type, e.g. 'facture_send'"},
+                    "active": {"type": "integer", "enum": [0, 1], "description": "Filter by active flag"},
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_email_template",
+            description=(
+                "Fetch one email template by id (GET /emailtemplates/{id}) or by exact label "
+                "(GET /emailtemplates/label/{label}). Read an existing template before reusing or updating it. "
+                "Compliance reminder: see create_email_template before using a template for marketing emails."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "template_id": {"type": "integer", "description": "Template id (rowid)"},
+                    "label": {"type": "string", "description": "Exact template label (mutually exclusive with template_id)"},
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="create_email_template",
+            description=(
+                "Create a reusable email template (POST /emailtemplates, Dolibarr >= 23). Required by Dolibarr: "
+                "label, topic, type_template. Optional: content (HTML allowed), lang, active, private, fk_user, "
+                "joinfiles, position, enabled, module. Substitution variables like __MYCOMPANY_NAME__ or "
+                "__USER_FULLNAME__ are resolved at send time by Dolibarr — verify the rendering before use. "
+            )
+            + _EMAILING_COMPLIANCE,  # noqa: W503
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string", "description": "Unique template label"},
+                    "topic": {"type": "string", "description": "Email subject (supports substitution variables)"},
+                    "type_template": {"type": "string", "description": "Template type, e.g. 'facture_send', 'propal_send'"},
+                    "content": {"type": "string", "description": "Email body, HTML allowed (supports substitution variables)"},
+                    "lang": {"type": "string", "description": "Language code, e.g. 'fr_FR' or 'fr_FR:UTF-8'"},
+                    "active": {"type": "integer", "enum": [0, 1], "default": 1, "description": "1 = template usable"},
+                    "private": {"type": "integer", "enum": [0, 1], "default": 0, "description": "1 = visible by its owner only"},
+                    "joinfiles": {
+                        "type": "integer",
+                        "enum": [0, 1],
+                        "default": 0,
+                        "description": "1 = attach joined files when sending",
+                    },
+                    "position": {"type": "integer", "description": "Display position (x01..x99 as integer)"},
+                    "enabled": {"type": "string", "description": "Condition expression for when the template is offered"},
+                    "module": {"type": "string", "description": "Module that owns the template, e.g. 'facture'"},
+                },
+                "required": ["label", "topic", "type_template"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_mailings",
+            description=(
+                "List mass mailings (email campaigns, GET /mailings, Dolibarr >= 23). Mailing status: "
+                "0=draft, 1=validated, 2=sent partially, 3=sent completely. Inventory existing campaigns "
+                "before creating a new one. " + _EMAILING_COMPLIANCE_SHORT
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "default": 100, "description": "Page size"},
+                    "page": {"type": "integer", "default": 1, "description": "Page number, starts at 1"},
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_mailing",
+            description=(
+                "Fetch one mass mailing (GET /mailings/{id}, Dolibarr >= 23): subject, body, sender, status. "
+                "Compliance reminder: see create_mailing before building a recipient list."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "mailing_id": {"type": "integer", "description": "Mailing id (rowid)"},
+                },
+                "required": ["mailing_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_mailing_targets",
+            description=(
+                "List the recipients of a mass mailing (GET /mailings/{id}/targets, Dolibarr >= 23). Target "
+                "status: 0=not sent, 1=sent, 2=read, 3=read and unsubscribed, -1=error. 'other' holds the "
+                "';'-separated values substituted as __OTHER1__..__OTHER5__ in the body. Use it to review a "
+                "recipient list, log opt-outs and build the post-send report (sent / failed / unsubscribed / "
+                "invalid). " + _EMAILING_COMPLIANCE_SHORT
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "mailing_id": {"type": "integer", "description": "Mailing id (rowid)"},
+                    "limit": {"type": "integer", "default": 100, "description": "Page size"},
+                    "page": {"type": "integer", "default": 1, "description": "Page number, starts at 1"},
+                },
+                "required": ["mailing_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="create_mailing",
+            description=(
+                "Create a mass mailing (email campaign, POST /mailings, Dolibarr >= 23). Required: title, "
+                "subject (sent as 'sujet'), body, email_from — Dolibarr refuses to save a mailing without a "
+                "sender ('ErrorFieldRequired MailFrom'). The campaign is created as a DRAFT: Dolibarr exposes "
+                "no REST endpoint to send it, so it must be validated and sent from the Dolibarr Mailing UI "
+                "with explicit human confirmation. Before sending, review the recipient list and honor every "
+                "opt-out. "
+            )
+            + _EMAILING_COMPLIANCE,  # noqa: W503
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Internal campaign name"},
+                    "subject": {"type": "string", "description": "Email subject (sent as 'sujet')"},
+                    "body": {
+                        "type": "string",
+                        "description": "Email body, HTML allowed; supports __EMAIL__, __LASTNAME__, __FIRSTNAME__, __OTHER1__..__OTHER5__",
+                    },
+                    "email_from": {
+                        "type": "string",
+                        "description": "Sender address shown to recipients, e.g. 'My Company <contact@mycompany.example>'",
+                    },
+                },
+                "required": ["title", "subject", "body", "email_from"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="add_mailing_target",
+            description=(
+                "Add one recipient to a mass mailing (POST /mailings/{id}/createTarget, Dolibarr >= 23). "
+                "lastname/firstname feed __LASTNAME__/__FIRSTNAME__; other is one ';'-separated string feeding "
+                "__OTHER1__..__OTHER5__. Target only generic professional addresses (a shared or role-based "
+                "company address), never personal mailboxes (prenom.nom@...): the address format, not its "
+                "domain, tells a personal mailbox — when in doubt, exclude the address and log the reason "
+                "in the campaign report. "
+            )
+            + _EMAILING_COMPLIANCE,  # noqa: W503
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "mailing_id": {"type": "integer", "description": "Mailing id (rowid)"},
+                    "email": {"type": "string", "description": "Recipient email address (generic professional address only)"},
+                    "lastname": {"type": "string", "description": "Recipient last name (feeds __LASTNAME__)"},
+                    "firstname": {"type": "string", "description": "Recipient first name (feeds __FIRSTNAME__)"},
+                    "other": {"type": "string", "description": "';'-separated values feeding __OTHER1__..__OTHER5__"},
+                },
+                "required": ["mailing_id", "email"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_email_template",
+            description=(
+                "Update an email template (PUT /emailtemplates/{id}, Dolibarr >= 23). Only the given fields "
+                "change: Dolibarr merges them into the fetched template. 'id' and 'datec' are refused by "
+                "Dolibarr, and a non-admin user can only update templates they own (fk_user). Returns the "
+                "updated template; to retire a template without breaking references, use active=0 instead "
+                "of deleting it. "
+            )
+            + _EMAILING_COMPLIANCE,  # noqa: W503
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "template_id": {"type": "integer", "description": "Template id (rowid)"},
+                    "label": {"type": "string", "description": "Unique template label"},
+                    "topic": {"type": "string", "description": "Email subject (supports substitution variables)"},
+                    "type_template": {"type": "string", "description": "Template type, e.g. 'facture_send', 'propal_send'"},
+                    "content": {"type": "string", "description": "Email body, HTML allowed (supports substitution variables)"},
+                    "lang": {"type": "string", "description": "Language code, e.g. 'fr_FR' or 'fr_FR:UTF-8'"},
+                    "active": {"type": "integer", "enum": [0, 1], "description": "1 = template usable"},
+                    "private": {"type": "integer", "enum": [0, 1], "description": "1 = visible by its owner only"},
+                    "joinfiles": {
+                        "type": "integer",
+                        "enum": [0, 1],
+                        "description": "1 = attach joined files when sending",
+                    },
+                    "position": {"type": "integer", "description": "Display position (x01..x99 as integer)"},
+                    "enabled": {"type": "string", "description": "Condition expression for when the template is offered"},
+                    "module": {"type": "string", "description": "Module that owns the template, e.g. 'facture'"},
+                },
+                "required": ["template_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="delete_email_template",
+            description=(
+                "Delete an email template (DELETE /emailtemplates/{id}, Dolibarr >= 23). A non-admin user "
+                "can only delete templates they own (fk_user check). Deleting a template never touches the "
+                "traces of already-sent mailings: their campaigns and the recipient statuses stay in "
+                "Dolibarr. Prefer active=0 via update_email_template when the template must stay "
+                "referenced. Compliance reminder (GDPR (EU) 2016/679): deleting a template is not a way to "
+                "erase the record of a past campaign — sent campaigns and their opt-out traces are kept."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "template_id": {"type": "integer", "description": "Template id (rowid)"},
+                },
+                "required": ["template_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_mailing",
+            description=(
+                "Update a mass mailing (PUT /mailings/{id}, Dolibarr >= 23). Only the given fields change: "
+                "Dolibarr merges them into the fetched campaign ('subject' is sent as 'sujet'). Refuses a "
+                "campaign that was already sent (status 2=sent partially, 3=sent completely): the record "
+                "of what was sent must stay authentic. Review the content and the recipient list before "
+                "validating and sending from the Dolibarr Mailing UI. "
+            )
+            + _EMAILING_COMPLIANCE,  # noqa: W503
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "mailing_id": {"type": "integer", "description": "Mailing id (rowid)"},
+                    "title": {"type": "string", "description": "Internal campaign name"},
+                    "subject": {"type": "string", "description": "Email subject (sent as 'sujet')"},
+                    "body": {
+                        "type": "string",
+                        "description": "Email body, HTML allowed; supports __EMAIL__, __LASTNAME__, __FIRSTNAME__, __OTHER1__..__OTHER5__",
+                    },
+                    "email_from": {
+                        "type": "string",
+                        "description": "Sender address shown to recipients, e.g. 'My Company <contact@mycompany.example>'",
+                    },
+                },
+                "required": ["mailing_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="delete_mailing",
+            description=(
+                "Delete a mass mailing (DELETE /mailings/{id}, Dolibarr >= 23), only when it carries no "
+                "sending trace: a campaign already sent (status 2 or 3) or with any recipient whose target "
+                "status is 1=sent, 2=read, 3=read and unsubscribed is refused — Dolibarr would delete the "
+                "recipients along with the campaign, and traces of already-sent mailings are never deleted. "
+                "A draft or validated campaign whose recipients were all unsent (0=not sent, -1=error) can "
+                "be deleted; archive a sent campaign from the Dolibarr Mailing UI instead. Compliance "
+                "reminder (GDPR (EU) 2016/679, accountability): the refusal protects the record of past "
+                "communications and the opt-out traces; erasing a recipient list to hide a past campaign "
+                "is not supported."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "mailing_id": {"type": "integer", "description": "Mailing id (rowid)"},
+                },
+                "required": ["mailing_id"],
+                "additionalProperties": False,
+            },
+        ),
+        # Emailing substitution tags reference (static, no Dolibarr call)
+        Tool(
+            name="get_emailing_substitution_fields",
+            description=(
+                "Reference catalogue of the substitution tags (fields) usable in the emailing tools, "
+                "with a short description and, for the mailing recipient tags, the add_mailing_target "
+                "parameter they come from. Pass context=mailing for the tags resolved per recipient "
+                "when a mass mailing is sent from the Dolibarr Mailing UI (__EMAIL__, __LASTNAME__, "
+                "__FIRSTNAME__, __OTHER1__..__OTHER5__, __UNSUBSCRIBE__, __CHECK_READ__), or "
+                "context=email_template for the tags resolved when Dolibarr sends an email template "
+                "(__REF__, __THIRDPARTY_NAME__, __USER_SIGNATURE__, __MYCOMPANY_NAME__); without "
+                "context both catalogues are returned. Static reference built from the Dolibarr "
+                "source: no Dolibarr instance is called, and the enabled modules and version decide "
+                "which tags are actually resolved at sending time. " + _EMAILING_COMPLIANCE_SHORT
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "context": {
+                        "type": "string",
+                        "enum": ["mailing", "email_template"],
+                        "description": "Restrict the catalogue to one context; omit to return both",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
         # Raw API Access
         Tool(
             name="dolibarr_raw_api",
@@ -4185,6 +4829,20 @@ async def handle_call_tool(name: str, arguments: dict):
                 ref = arguments.pop("ref", None)
                 result = await client.update_ticket(ticket_id=ticket_id, ref=ref, **arguments)
 
+            elif name == "get_emailing_substitution_fields":
+                context = arguments.get("context")
+                if context is None:
+                    result = _EMAILING_SUBSTITUTION_CATALOG
+                elif context in _EMAILING_SUBSTITUTION_CATALOG:
+                    result = _EMAILING_SUBSTITUTION_CATALOG[context]
+                else:
+                    valid = ", ".join(sorted(_EMAILING_SUBSTITUTION_CATALOG))
+                    result = {
+                        "error": "Invalid context",
+                        "status": 400,
+                        "message": f"Unknown context '{context}'. Valid values: {valid}.",
+                    }
+
             # Raw API Access
             elif name == "pay_vat":
                 result = await client.pay_vat(
@@ -4197,6 +4855,54 @@ async def handle_call_tool(name: str, arguments: dict):
                     note=arguments.get("note"),
                     closepaidvat=arguments.get("closepaidvat", 1),
                 )
+
+            # Emailing (email templates & mass mailings)
+            elif name == "get_email_templates":
+                result = await client.get_email_templates(
+                    limit=arguments.get("limit", 100),
+                    page=arguments.get("page", 1),
+                    type_template=arguments.get("type_template"),
+                    active=arguments.get("active"),
+                )
+
+            elif name == "get_email_template":
+                result = await client.get_email_template(
+                    template_id=arguments.get("template_id"),
+                    label=arguments.get("label"),
+                )
+
+            elif name == "create_email_template":
+                result = await client.create_email_template(data=arguments)
+
+            elif name == "get_mailings":
+                result = await client.get_mailings(limit=arguments.get("limit", 100), page=arguments.get("page", 1))
+
+            elif name == "get_mailing":
+                result = await client.get_mailing(arguments["mailing_id"])
+
+            elif name == "get_mailing_targets":
+                result = await client.get_mailing_targets(
+                    arguments["mailing_id"], limit=arguments.get("limit", 100), page=arguments.get("page", 1)
+                )
+
+            elif name == "create_mailing":
+                result = await client.create_mailing(**arguments)
+
+            elif name == "add_mailing_target":
+                result = await client.add_mailing_target(**arguments)
+
+            elif name == "update_email_template":
+                template_id = arguments.pop("template_id")
+                result = await client.update_email_template(template_id, data=arguments)
+
+            elif name == "delete_email_template":
+                result = await client.delete_email_template(arguments["template_id"])
+
+            elif name == "update_mailing":
+                result = await client.update_mailing(**arguments)
+
+            elif name == "delete_mailing":
+                result = await client.delete_mailing(arguments["mailing_id"])
 
             elif name == "dolibarr_raw_api":
                 confirmation_reason = arguments.pop("confirmation_reason", None)
