@@ -1,0 +1,6 @@
+# Bandit configuration: hardcoded test credentials are expected in tests.
+# B105/B106 only suppressed for test files, not for src/.
+per-file-ignores:
+  tests/*:
+    - B105  # hardcoded_password_string
+    - B106  # hardcoded_password_funcarg
