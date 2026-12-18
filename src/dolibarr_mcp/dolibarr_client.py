@@ -2124,6 +2124,150 @@ class DolibarrClient:
         return await self.request("POST", f"proposals/{proposal_id}/validate", data={"notrigger": not_trigger})
 
     # ============================================================================
+    # SUPPLIER PROPOSALS (PRICE REQUESTS)
+    # ============================================================================
+
+    async def get_supplier_proposals(
+        self,
+        limit: int = 20,
+        supplier_id: Optional[int] = None,
+        status: Optional[int] = None,
+        page: int = 0,
+        sortfield: Optional[str] = None,
+        sortorder: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Get list of supplier proposals (price requests). ``page`` is zero-based.
+
+        ``supplier_id`` travels as the ``thirdparty_ids`` query parameter (the
+        index endpoint honors it); ``status`` as a single ``sqlfilters``
+        condition, like every supplier endpoint.
+        """
+        params: Dict[str, Any] = {"limit": limit}
+        if supplier_id is not None:
+            params["thirdparty_ids"] = str(supplier_id)
+        if status is not None:
+            params["sqlfilters"] = f"(t.fk_statut:=:{int(status)})"
+        if page:
+            params["page"] = page
+        if sortfield:
+            params["sortfield"] = sortfield
+        if sortorder:
+            params["sortorder"] = sortorder
+
+        try:
+            result = await self.request("GET", "supplierproposals", params=params)
+        except DolibarrAPIError as exc:
+            # Dolibarr answers 404 when the filtered list is empty.
+            if exc.status_code == 404:
+                return []
+            raise
+        return result if isinstance(result, list) else []
+
+    async def get_supplier_proposal_by_id(self, supplier_proposal_id: int) -> Dict[str, Any]:
+        """Get one supplier proposal (price request), lines included."""
+        return await self.request("GET", f"supplierproposals/{supplier_proposal_id}")
+
+    def _prepare_supplier_proposal_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        aliases = {
+            "supplier_id": "socid",
+            "project_id": "fk_projet",
+            "payment_terms_id": "fk_cond_reglement",
+            "payment_mode_id": "fk_mode_reglement",
+        }
+        for alias, field in aliases.items():
+            if alias in payload and field not in payload:
+                payload[field] = payload.pop(alias)
+        if "delivery_date" in payload:
+            payload["delivery_date"] = self._date_to_epoch(payload["delivery_date"])
+        return payload
+
+    async def create_supplier_proposal(
+        self,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Create a draft supplier proposal (price request) for a supplier.
+
+        No lines are sent at creation: Dolibarr <= 24.0.x inserts empty lines
+        when a ``lines`` array travels in the POST (fixed in develop,
+        Dolibarr/dolibarr#41007, no 24.0.x backport), so any ``lines`` argument
+        is dropped. Lines are added afterwards with
+        ``add_supplier_proposal_line`` (Dolibarr 25+). Returns the new id
+        together with the draft (PROV) reference.
+        """
+        payload = self._prepare_supplier_proposal_payload(self._merge_payload(data, **kwargs))
+        payload.pop("lines", None)
+        payload = self._validate_payload(
+            endpoint="supplierproposals",
+            payload=payload,
+            required_fields=["socid"],
+        )
+        result = await self.request("POST", "supplierproposals", data=payload)
+        proposal_id = self._extract_identifier(result)
+        ref = None
+        try:
+            draft = await self.request("GET", f"supplierproposals/{proposal_id}")
+            if isinstance(draft, dict):
+                ref = draft.get("ref")
+        except DolibarrAPIError:
+            pass
+        return {"id": proposal_id, "ref": ref}
+
+    async def update_supplier_proposal(
+        self,
+        supplier_proposal_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update the header of a supplier proposal (price request)."""
+        payload = self._prepare_supplier_proposal_payload(self._merge_payload(data, **kwargs))
+        return await self.request("PUT", f"supplierproposals/{supplier_proposal_id}", data=payload)
+
+    async def delete_supplier_proposal(self, supplier_proposal_id: int) -> Dict[str, Any]:
+        """Delete a supplier proposal (price request), draft only.
+
+        Dolibarr's REST delete has no status guard, so the client refuses a
+        proposal whose status is anything but draft (0) or unreadable: price
+        requests that were answered, signed or refused stay in Dolibarr.
+        """
+        self._require_positive_int_id("supplier_proposal_id", supplier_proposal_id, endpoint="supplierproposals")
+        current = await self.request("GET", f"supplierproposals/{supplier_proposal_id}")
+        status = self._to_int(current.get("status", current.get("statut")))
+        if status != 0:
+            message = (
+                f"supplier proposal {supplier_proposal_id} is not a draft (status {status}) and cannot be "
+                "deleted; only draft price requests are deleted, keep answered/signed/refused ones in Dolibarr"
+            )
+            raise DolibarrValidationError(
+                message=message,
+                status_code=409,
+                response_data=self._build_validation_error(
+                    endpoint=f"supplierproposals/{supplier_proposal_id}",
+                    message=message,
+                    status=409,
+                ),
+            )
+        return await self.request("DELETE", f"supplierproposals/{supplier_proposal_id}")
+
+    async def add_supplier_proposal_line(
+        self,
+        supplier_proposal_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Add a line to a draft supplier proposal; returns the line id.
+
+        The REST route ``POST /supplierproposals/{id}/line`` (singular) only
+        exists on Dolibarr >= 25.0.0; the server tool refuses the call with a
+        clear message on older instances.
+        """
+        payload = self._merge_payload(data, **kwargs)
+        if "product_id" in payload:
+            payload["fk_product"] = payload.pop("product_id")
+        self._map_line_vat(payload)
+        return await self.request("POST", f"supplierproposals/{supplier_proposal_id}/line", data=payload)
+
+    # ============================================================================
     # CONTACT MANAGEMENT
     # ============================================================================
 

@@ -20,6 +20,18 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   `validate_proposal`. Dates are given as `YYYY-MM-DD`; `update_proposal` keeps the validity period,
   which Dolibarr otherwise resets to its default on every header update.
 
+- Supplier proposals (price requests, `/supplierproposals`): `get_supplier_proposals` (compact list
+  filtered by supplier via `thirdparty_ids` and status, sorted and paginated),
+  `get_supplier_proposal_by_id`, `create_supplier_proposal` (draft with its `PROVn` reference, notes,
+  `delivery_date` - price requests have no validity date; never sends lines, since a `lines` array in the
+  POST inserts empty lines on Dolibarr \<= 24.0.x, fixed in develop only), `update_supplier_proposal`,
+  `delete_supplier_proposal` (draft only: non-drafts are refused so the trace of sent price requests is
+  preserved) and `add_supplier_proposal_line` (Dolibarr 25.0.0+ only: `POST /supplierproposals/{id}/line`
+  was added in 25.0.0 with no 24.0.x backport; the tool reads the instance version from the status
+  endpoint and refuses with an explicit error below 25). No tool for validate, line update/delete or
+  document upload: those REST endpoints do not exist on any released Dolibarr (`POST /documents/upload`
+  refuses `modulepart=supplier_proposal`).
+
 - Emailing tools (email templates & mass mailings, Dolibarr >= 23, both endpoints probed and hidden when
   absent): `get_email_templates`, `get_email_template` (by id or exact label), `create_email_template`
   (Dolibarr requires `label`, `topic`, `type_template`), `update_email_template`

@@ -26,6 +26,11 @@ coverage, and contributor workflows.
   was sent (target status 1, 2 or 3). `get_emailing_substitution_fields` lists the substitution tags
   (`__EMAIL__`, `__LASTNAME__`, `__OTHER1__`..`__OTHER5__`, `__UNSUBSCRIBE__`, ...) usable in mailings
   and templates, with a short description of each.
+- **Supplier proposals (price requests)** – CRUD tools on `/supplierproposals`, scoped to what the REST
+  API actually offers: no tool for validate, line update/delete or document upload (no endpoint exists on
+  any released Dolibarr). `add_supplier_proposal_line` reads the instance version and refuses with an
+  explicit error below Dolibarr 25.0.0, and `delete_supplier_proposal` refuses non-drafts so the trace of
+  sent price requests is preserved.
 - **Advanced Search** – Server-side filtering for products, customers, and projects to minimize token
   usage and costs.
 - **Async/await HTTP client** – Efficient Dolibarr API wrapper with structured error handling.
