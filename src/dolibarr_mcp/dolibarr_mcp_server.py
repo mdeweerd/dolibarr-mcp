@@ -128,6 +128,13 @@ _SERVER_DOCS = {
             "update_supplier_proposal, delete_supplier_proposal (draft only), add_supplier_proposal_line "
             "(Dolibarr 25.0.0+ only, refused with an explicit error on older instances)"
         ),
+        "supplier_orders": (
+            "get_supplier_orders (native status keyword filter), get_supplier_order_by_id, "
+            "create_supplier_order, update_supplier_order, delete_supplier_order (draft only), "
+            "add_supplier_order_line (Dolibarr 23.0.0+ only, refused with an explicit error on older "
+            "instances), validate_supplier_order, approve_supplier_order, send_supplier_order "
+            "(approved orders only), receive_supplier_order (sent orders only)"
+        ),
         "bank": "get_bank_accounts, get_bank_lines, get_bank_line_links, create_bank_line",
         "social_contributions": "get_social_contributions, create/update_social_contribution, add_social_contribution_payment (skipped when the instance lacks the endpoint)",
         "emailing": (
@@ -186,6 +193,12 @@ _SERVER_DOCS = {
         "party). A lines array in POST /supplierproposals inserts empty lines on Dolibarr <= 24.0.x "
         "(fixed in develop only), so create_supplier_proposal never sends lines; price requests also "
         "have no validity date (expose delivery_date instead).",
+        "Supplier orders: the REST POST ignores a lines array (create_supplier_order never sends "
+        "lines), and neither POST {id}/makeorder nor CommandeFournisseur::commande() checks the "
+        "status on Dolibarr 24.0.x and older (fixed upstream in develop only), so send_supplier_order "
+        "refuses anything but an approved order and receive_supplier_order anything but a sent one; "
+        "line update/delete, settodraft, refuse, cancel and the invoiced flags are 25.0+ routes with "
+        "no tool here.",
     ],
 }
 INVOICE_SORT_FIELDS = {"date": "t.datef", "ref": "t.ref", "id": "t.rowid"}
@@ -199,6 +212,33 @@ PROPOSAL_STATUS_CODES = {label: code for code, label in PROPOSAL_STATUS_LABELS.i
 SUPPLIER_PROPOSAL_SORT_FIELDS = {"date": "t.datec", "ref": "t.ref", "id": "t.rowid"}
 SUPPLIER_PROPOSAL_STATUS_LABELS = {0: "draft", 1: "validated", 2: "signed", 3: "not_signed", 4: "closed"}
 SUPPLIER_PROPOSAL_STATUS_CODES = {label: code for code, label in SUPPLIER_PROPOSAL_STATUS_LABELS.items()}
+
+# Supplier orders cover the full purchase lifecycle: the statuses are CommandeFournisseur's
+# (fk_statut 0-9), and the index endpoint takes the status filter as a native keyword (draft,
+# validated, approved, running, received_start, received_end, cancelled, refused) instead of the
+# sqlfilters condition the other supplier endpoints need.
+SUPPLIER_ORDER_SORT_FIELDS = {"date": "t.date_commande", "ref": "t.ref", "id": "t.rowid"}
+SUPPLIER_ORDER_STATUS_LABELS = {
+    0: "draft",
+    1: "validated",
+    2: "approved",
+    3: "sent_to_supplier",
+    4: "received_partially",
+    5: "received_completely",
+    6: "cancelled",
+    7: "cancelled_after_order",
+    9: "refused",
+}
+SUPPLIER_ORDER_STATUS_FILTERS = (
+    "draft",
+    "validated",
+    "approved",
+    "running",
+    "received_start",
+    "received_end",
+    "cancelled",
+    "refused",
+)
 
 
 def _to_iso_date(value: Any) -> str | None:
@@ -276,6 +316,24 @@ def _summarize_supplier_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
         "total_ttc": proposal.get("total_ttc"),
         "status": SUPPLIER_PROPOSAL_STATUS_LABELS.get(status, status) if status is not None else None,
         "project_id": _to_int(proposal.get("fk_projet") or proposal.get("fk_project")),
+    }
+
+
+def _summarize_supplier_order(order: dict[str, Any]) -> dict[str, Any]:
+    """Compact summary of a supplier order (purchase order)."""
+    status = _to_int(order.get("status", order.get("statut")))
+    return {
+        "id": _to_int(order.get("id")),
+        "ref": order.get("ref"),
+        "ref_supplier": order.get("ref_supplier") or None,
+        "socid": _to_int(order.get("socid")),
+        "date": _to_iso_date(order.get("date_commande") or order.get("date")),
+        "delivery_date": _to_iso_date(order.get("delivery_date") or order.get("date_livraison")),
+        "total_ht": order.get("total_ht"),
+        "total_tva": order.get("total_tva"),
+        "total_ttc": order.get("total_ttc"),
+        "status": SUPPLIER_ORDER_STATUS_LABELS.get(status, status) if status is not None else None,
+        "project_id": _to_int(order.get("fk_project") or order.get("fk_projet")),
     }
 
 
@@ -487,7 +545,20 @@ def _document_contents(downloaded: dict, modulepart: str, original_file: str, in
 
 
 RAW_API_TOOL = "dolibarr_raw_api"
-_WRITE_PREFIXES = ("create_", "update_", "delete_", "add_", "set_", "validate_", "pay_", "upload_", "batch_")
+_WRITE_PREFIXES = (
+    "create_",
+    "update_",
+    "delete_",
+    "add_",
+    "set_",
+    "validate_",
+    "approve_",
+    "send_",
+    "receive_",
+    "pay_",
+    "upload_",
+    "batch_",
+)
 
 
 def is_write_tool(name: str) -> bool:
@@ -3152,6 +3223,321 @@ def _all_tools():
                 "additionalProperties": False,
             },
         ),
+        # Supplier Orders (Purchase Orders)
+        Tool(
+            name="get_supplier_orders",
+            description=(
+                "List supplier orders (purchase orders), newest first by default, optionally filtered "
+                "by supplier and/or a native status keyword. Resolve the supplier's socid first "
+                "(search_thirdparties) and pass it as supplier_id. Returns a compact summary per order; "
+                "use get_supplier_order_by_id for lines and full details."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_id": {
+                        "type": "integer",
+                        "description": "Only purchase orders of this supplier third party (socid).",
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": list(SUPPLIER_ORDER_STATUS_FILTERS),
+                        "description": "Native status keyword filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of orders per page (default: 20, max: 200).",
+                        "default": 20,
+                        "minimum": 1,
+                        "maximum": 200,
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Zero-based page number (default: 0).",
+                        "default": 0,
+                        "minimum": 0,
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["date", "ref", "id"],
+                        "description": "Sort field (default: date, the order date).",
+                        "default": "date",
+                    },
+                    "sort_order": {
+                        "type": "string",
+                        "enum": ["desc", "asc"],
+                        "description": "Sort order (default: desc, newest first).",
+                        "default": "desc",
+                    },
+                    "full": {
+                        "type": "boolean",
+                        "description": "Return the raw Dolibarr objects instead of the compact summary.",
+                        "default": False,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_supplier_order_by_id",
+            description=("Get one supplier order (purchase order), lines included, by its numeric Dolibarr ID."),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_order_id": {
+                        "type": "integer",
+                        "description": "Numeric Dolibarr supplier order ID.",
+                    }
+                },
+                "required": ["supplier_order_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="create_supplier_order",
+            description=(
+                "ALWAYS creates a new draft supplier order (purchase order); it stays a draft until "
+                "validated. Resolve the supplier ID first (search_thirdparties). NO lines can be "
+                "passed here: the REST POST ignores a lines array, and lines are added afterwards "
+                "with add_supplier_order_line (Dolibarr 23+). Returns the new supplier_order_id "
+                "and the draft ref."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_id": {
+                        "type": "integer",
+                        "description": "Supplier third party ID (socid)",
+                    },
+                    "delivery_date": {
+                        "type": "string",
+                        "description": "Expected delivery date (YYYY-MM-DD, optional)",
+                    },
+                    "payment_terms_id": {
+                        "type": "integer",
+                        "description": "Payment terms ID (c_payment_term rowid)",
+                    },
+                    "payment_mode_id": {
+                        "type": "integer",
+                        "description": "Payment method ID (c_paiement id)",
+                    },
+                    "project_id": {
+                        "type": "integer",
+                        "description": "Linked project ID",
+                    },
+                    "note_public": {
+                        "type": "string",
+                        "description": "Public note, printed on the PDF",
+                    },
+                    "note_private": {
+                        "type": "string",
+                        "description": "Private note, internal only",
+                    },
+                },
+                "required": ["supplier_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_supplier_order",
+            description=(
+                "Update the header of an existing supplier order (purchase order): notes, delivery "
+                "date, payment terms/mode, project. Lines are not touched."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_order_id": {
+                        "type": "integer",
+                        "description": "Supplier order ID to update",
+                    },
+                    "delivery_date": {
+                        "type": "string",
+                        "description": "Expected delivery date (YYYY-MM-DD)",
+                    },
+                    "payment_terms_id": {
+                        "type": "integer",
+                        "description": "Payment terms ID (c_payment_term rowid)",
+                    },
+                    "payment_mode_id": {
+                        "type": "integer",
+                        "description": "Payment method ID (c_paiement id)",
+                    },
+                    "project_id": {
+                        "type": "integer",
+                        "description": "Linked project ID",
+                    },
+                    "note_public": {
+                        "type": "string",
+                        "description": "Public note, printed on the PDF",
+                    },
+                    "note_private": {
+                        "type": "string",
+                        "description": "Private note, internal only",
+                    },
+                },
+                "required": ["supplier_order_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="delete_supplier_order",
+            description=(
+                "Delete a supplier order (purchase order). DRAFT ONLY: an order that was validated, "
+                "approved, sent or received is refused, so the trace of placed orders is preserved."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_order_id": {
+                        "type": "integer",
+                        "description": "Supplier order ID to delete",
+                    }
+                },
+                "required": ["supplier_order_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="add_supplier_order_line",
+            description=(
+                "Add a line to a draft supplier order (purchase order). Dolibarr 23.0.0+ ONLY: the "
+                "underlying POST /supplierorders/{id}/lines route does not exist on older instances "
+                "(the call is refused with an explicit error there). Returns the new line ID."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_order_id": {
+                        "type": "integer",
+                        "description": "Supplier order ID",
+                    },
+                    "desc": {
+                        "type": "string",
+                        "description": "Line description (HTML allowed). For a product line, extra text under the label.",
+                    },
+                    "qty": {"type": "number", "description": "Quantity"},
+                    "subprice": {"type": "number", "description": "Unit price excluding tax"},
+                    "vat": {"type": "number", "description": "VAT rate in percent (e.g. 20)"},
+                    "remise_percent": {
+                        "type": "number",
+                        "description": "Line discount in percent (100 = free of charge)",
+                    },
+                    "product_id": {
+                        "type": "integer",
+                        "description": "Product or service ID to link (optional)",
+                    },
+                    "product_type": {
+                        "type": "integer",
+                        "description": "Type of line (0=Product, 1=Service)",
+                    },
+                },
+                "required": ["supplier_order_id", "qty", "subprice"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="validate_supplier_order",
+            description="Validate a draft supplier order (purchase order), optionally into a warehouse.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_order_id": {
+                        "type": "integer",
+                        "description": "Supplier order ID to validate",
+                    },
+                    "warehouse_id": {
+                        "type": "integer",
+                        "description": "Warehouse ID to use (default: 0)",
+                        "default": 0,
+                    },
+                },
+                "required": ["supplier_order_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="approve_supplier_order",
+            description="Approve a validated supplier order (purchase order).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_order_id": {
+                        "type": "integer",
+                        "description": "Supplier order ID to approve",
+                    },
+                    "warehouse_id": {
+                        "type": "integer",
+                        "description": "Warehouse ID to use (default: 0)",
+                        "default": 0,
+                    },
+                },
+                "required": ["supplier_order_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="send_supplier_order",
+            description=(
+                "Send an approved supplier order to the supplier (makeorder). APPROVED ORDERS ONLY: "
+                "the makeorder route has no status guard on Dolibarr 24.0.x and older, so anything "
+                "but an approved order is refused."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_order_id": {
+                        "type": "integer",
+                        "description": "Supplier order ID to send",
+                    },
+                    "date": {
+                        "type": "string",
+                        "description": "Send date (YYYY-MM-DD)",
+                    },
+                    "method": {
+                        "type": "integer",
+                        "description": "Send method (0=manual, 1=email, 2=fax, 3=portal, default: 0)",
+                        "default": 0,
+                    },
+                    "comment": {
+                        "type": "string",
+                        "description": "Comment attached to the send action",
+                        "default": "",
+                    },
+                },
+                "required": ["supplier_order_id", "date"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="receive_supplier_order",
+            description=(
+                "Receive a sent supplier order (partial or complete delivery). SENT OR PARTIALLY "
+                "RECEIVED ORDERS ONLY: the receive route has no status guard on Dolibarr 24.0.x "
+                "and older, so anything but a sent (3) or partially received (4) order is refused."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_order_id": {
+                        "type": "integer",
+                        "description": "Supplier order ID to receive",
+                    },
+                    "lines": {
+                        "type": "array",
+                        "description": "Lines received: [{fk_product, qty, warehouse}]",
+                        "items": {"type": "object"},
+                    },
+                    "comment": {
+                        "type": "string",
+                        "description": "Comment attached to the reception",
+                        "default": "",
+                    },
+                },
+                "required": ["supplier_order_id", "lines"],
+                "additionalProperties": False,
+            },
+        ),
         # Contact Management CRUD
         Tool(
             name="get_contacts",
@@ -4931,6 +5317,89 @@ async def handle_call_tool(name: str, arguments: dict):
                 else:
                     supplier_proposal_id = arguments.pop("supplier_proposal_id")
                     result = await client.add_supplier_proposal_line(supplier_proposal_id, **arguments)
+
+            elif name == "get_supplier_orders":
+                limit = max(1, min(int(arguments.get("limit", 20)), INVOICE_LIST_MAX_LIMIT))
+                sort_by = arguments.get("sort_by", "date")
+                sort_order = arguments.get("sort_order", "desc")
+                if sort_by not in SUPPLIER_ORDER_SORT_FIELDS:
+                    raise ValueError(f"sort_by must be one of {sorted(SUPPLIER_ORDER_SORT_FIELDS)}")
+                if sort_order not in ("asc", "desc"):
+                    raise ValueError("sort_order must be 'asc' or 'desc'")
+                status = arguments.get("status")
+                if status is not None and status not in SUPPLIER_ORDER_STATUS_FILTERS:
+                    raise ValueError(f"status must be one of {list(SUPPLIER_ORDER_STATUS_FILTERS)}")
+                orders = await client.get_supplier_orders(
+                    limit=limit,
+                    supplier_id=arguments.get("supplier_id"),
+                    status=status,
+                    page=max(0, int(arguments.get("page", 0))),
+                    sortfield=SUPPLIER_ORDER_SORT_FIELDS[sort_by],
+                    sortorder=sort_order.upper(),
+                )
+                if arguments.get("full"):
+                    result = orders
+                else:
+                    result = [_summarize_supplier_order(o) for o in orders]
+
+            elif name == "get_supplier_order_by_id":
+                result = await client.get_supplier_order_by_id(arguments["supplier_order_id"])
+
+            elif name == "create_supplier_order":
+                result = await client.create_supplier_order(**arguments)
+
+            elif name == "update_supplier_order":
+                supplier_order_id = arguments.pop("supplier_order_id")
+                result = await client.update_supplier_order(supplier_order_id, **arguments)
+
+            elif name == "delete_supplier_order":
+                result = await client.delete_supplier_order(arguments["supplier_order_id"])
+
+            elif name == "add_supplier_order_line":
+                # POST /supplierorders/{id}/lines exists only on Dolibarr >= 23.0.0:
+                # read the instance version and refuse on older versions.
+                version = await _dolibarr_version(client)
+                if version is None or version < (23, 0, 0):
+                    result = {
+                        "error": "Unsupported Dolibarr version",
+                        "status": 501,
+                        "message": (
+                            "add_supplier_order_line requires Dolibarr 23.0.0 or newer: the REST route "
+                            "POST /supplierorders/{id}/lines was added in 23.0.0 and this instance "
+                            "does not report a compatible version. On older versions add lines from "
+                            "the Dolibarr UI."
+                        ),
+                    }
+                else:
+                    supplier_order_id = arguments.pop("supplier_order_id")
+                    result = await client.add_supplier_order_line(supplier_order_id, **arguments)
+
+            elif name == "validate_supplier_order":
+                result = await client.validate_supplier_order(
+                    arguments["supplier_order_id"],
+                    warehouse_id=int(arguments.get("warehouse_id", 0)),
+                )
+
+            elif name == "approve_supplier_order":
+                result = await client.approve_supplier_order(
+                    arguments["supplier_order_id"],
+                    warehouse_id=int(arguments.get("warehouse_id", 0)),
+                )
+
+            elif name == "send_supplier_order":
+                result = await client.send_supplier_order(
+                    arguments["supplier_order_id"],
+                    arguments["date"],
+                    method=int(arguments.get("method", 0)),
+                    comment=arguments.get("comment", ""),
+                )
+
+            elif name == "receive_supplier_order":
+                result = await client.receive_supplier_order(
+                    arguments["supplier_order_id"],
+                    lines=arguments["lines"],
+                    comment=arguments.get("comment", ""),
+                )
 
             # Contact Management
             elif name == "get_contacts":
