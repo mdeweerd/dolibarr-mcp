@@ -32,9 +32,11 @@ def test_write_tool_detection():
     for name in [
         "create_invoice",
         "update_customer",
+        "batch_update_customers",
         "delete_user",
         "add_invoice_line",
         "set_invoice_project",
+        "set_thirdparty_category",
         "validate_invoice",
         "create_invoice_draft",
         "dolibarr_raw_api",
@@ -55,6 +57,16 @@ def test_read_only_hides_all_write_tools():
     names = {t.name for t in srv._all_tools() if srv.is_tool_allowed(t.name, cfg)}
     assert names and all(not srv.is_write_tool(n) for n in names)
     assert "get_invoices" in names
+    assert "batch_update_customers" not in names
+
+
+def test_batch_update_customers_schema_allowlist():
+    # FR-9.5: each batch item is an explicit allowlist; no generic update path.
+    tool = next(t for t in srv._all_tools() if t.name == "batch_update_customers")
+    items_schema = tool.inputSchema["properties"]["items"]["items"]
+    assert items_schema["additionalProperties"] is False
+    assert items_schema["required"] == ["customer_id"]
+    assert "customer_id" in items_schema["properties"]
 
 
 @pytest.mark.asyncio
@@ -67,6 +79,46 @@ async def test_call_tool_rejects_disabled_tool(monkeypatch):
     assert result.isError is True
     payload = json.loads(result.content[0].text)
     assert payload["status"] == 403
+
+
+def test_get_customers_schema_stays_backward_compatible():
+    # FR-9.7: new filters are optional; the required list must not grow.
+    tool = next(t for t in srv._all_tools() if t.name == "get_customers")
+    schema = tool.inputSchema
+    assert schema.get("required", []) == []
+    for param in ("limit", "page", "client"):
+        assert param in schema["properties"]
+    for param in ("idprof2_empty", "sort_by", "sort_order", "fields"):
+        assert param in schema["properties"]
+
+
+def test_update_customer_schema_is_an_explicit_allowlist():
+    # FR-9.3: the writable fields are an explicit allowlist (additionalProperties: false),
+    # so no generic update path can be opened by accident.
+    tool = next(t for t in srv._all_tools() if t.name == "update_customer")
+    schema = tool.inputSchema
+    assert schema["additionalProperties"] is False
+    assert schema["required"] == ["customer_id"]
+    expected = {
+        "customer_id",
+        "name",
+        "email",
+        "phone",
+        "address",
+        "zip",
+        "town",
+        "status",
+        "idprof1",
+        "idprof2",
+        "idprof3",
+        "idprof4",
+        "idprof5",
+        "idprof6",
+        "client",
+        "note_private",
+        "note_public",
+    }
+    assert set(schema["properties"]) == expected
 
 
 def test_defaults_are_safe():

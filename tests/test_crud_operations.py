@@ -17,7 +17,10 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from dolibarr_mcp import Config, DolibarrClient  # noqa: E402
-from dolibarr_mcp.dolibarr_client import DolibarrValidationError  # noqa: E402
+from dolibarr_mcp.dolibarr_client import (  # noqa: E402
+    DolibarrAPIError,
+    DolibarrValidationError,
+)
 
 
 class TestCRUDOperations:
@@ -88,6 +91,269 @@ class TestCRUDOperations:
             mock_request.return_value = 5
             await client.create_customer(name="X", type=2, code_fournisseur="SU-MANUAL")
         assert mock_request.call_args.kwargs["data"]["code_fournisseur"] == "SU-MANUAL"
+
+    @pytest.mark.asyncio
+    async def test_update_customer_passes_idprof_fields_to_put(self, client):
+        """Dolibarr's PUT /thirdparties/{id} writes siren/siret from the idprof1/idprof2
+        properties (siren/siret keys are a silent no-op), so they must reach the payload."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"id": 1}
+            await client.update_customer(1, idprof1="123456789", idprof2="12345678900012", idprof3="4711Z")
+        call = mock_request.call_args
+        assert call.args[0] == "PUT"
+        assert call.args[1] == "thirdparties/1"
+        payload = call.kwargs["data"]
+        assert payload["idprof1"] == "123456789"
+        assert payload["idprof2"] == "12345678900012"
+        assert payload["idprof3"] == "4711Z"
+
+    @pytest.mark.asyncio
+    async def test_get_customers_without_filter_sends_no_sqlfilters(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_customers(limit=50, page=2)
+        params = mock_request.call_args.kwargs["params"]
+        assert params["limit"] == 50
+        assert "sqlfilters" not in params
+
+    @pytest.mark.asyncio
+    async def test_get_customers_filters_on_client_type(self, client):
+        """client=N must translate to sqlfilters (t.client:=:N) on GET /thirdparties."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [{"id": 7, "client": 2}]
+            rows = await client.get_customers(client=2)
+        assert mock_request.call_args.args[1] == "thirdparties"
+        assert mock_request.call_args.kwargs["params"]["sqlfilters"] == "(t.client:=:2)"
+        assert rows == [{"id": 7, "client": 2}]
+
+    @pytest.mark.asyncio
+    async def test_get_customers_idprof2_empty_filter(self, client):
+        """idprof2_empty=True keeps rows whose SIRET (t.siret) is NULL or ''."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_customers(idprof2_empty=True)
+        sqlfilters = mock_request.call_args.kwargs["params"]["sqlfilters"]
+        assert "(t.siret:is:null)" in sqlfilters
+        assert "(t.siret:=:'')" in sqlfilters
+
+    @pytest.mark.asyncio
+    async def test_get_customers_combines_client_and_idprof2_empty(self, client):
+        """client and idprof2_empty filters are ANDed in one sqlfilters parameter."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_customers(client=0, idprof2_empty=True)
+        sqlfilters = mock_request.call_args.kwargs["params"]["sqlfilters"]
+        assert sqlfilters == "(t.client:=:0) AND ((t.siret:is:null) OR (t.siret:=:''))"
+
+    @pytest.mark.asyncio
+    async def test_get_customers_ids_filter(self, client):
+        """ids=[...] re-reads a batch in ONE call via sqlfilters on t.rowid."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [{"id": 12}, {"id": 42}]
+            rows = await client.get_customers(ids=[12, 42])
+        params = mock_request.call_args.kwargs["params"]
+        assert params["sqlfilters"] == "((t.rowid:=:12) OR (t.rowid:=:42))"
+        assert params["limit"] >= 2
+        assert rows == [{"id": 12}, {"id": 42}]
+
+    @pytest.mark.asyncio
+    async def test_get_customers_empty_ids_returns_empty_without_http(self, client):
+        with patch.object(client, "request") as mock_request:
+            rows = await client.get_customers(ids=[])
+        assert rows == []
+        mock_request.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "sort_by, sort_order, field, order",
+        [
+            ("id", "asc", "t.rowid", "ASC"),
+            ("id", "desc", "t.rowid", "DESC"),
+            ("name", None, "t.nom", "ASC"),
+            ("client", "desc", "t.client", "DESC"),
+        ],
+    )
+    async def test_get_customers_sort_params(self, client, sort_by, sort_order, field, order):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_customers(sort_by=sort_by, sort_order=sort_order)
+        params = mock_request.call_args.kwargs["params"]
+        assert params["sortfield"] == field
+        assert params["sortorder"] == order
+
+    @pytest.mark.asyncio
+    async def test_get_customers_rejects_unknown_sort_by(self, client):
+        with pytest.raises(ValueError, match="sort_by"):
+            await client.get_customers(sort_by="rowid; DROP TABLE llx_societe")  # must never reach the API
+
+    @pytest.mark.asyncio
+    async def test_get_customers_fields_projection(self, client):
+        """fields projects each row locally onto the allowlist; extra keys are dropped."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [
+                {"id": 1, "name": "ACME", "address": "1 rue de la Paix", "idprof2": "12345678900012", "internal_note": "x"}
+            ]
+            rows = await client.get_customers(fields=["id", "name", "idprof2"])
+        assert rows == [{"id": 1, "name": "ACME", "idprof2": "12345678900012"}]
+
+    @pytest.mark.asyncio
+    async def test_get_customers_rejects_unknown_field(self, client):
+        with pytest.raises(ValueError, match="Unknown fields"):
+            await client.get_customers(fields=["id", "password"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "method, kwargs, endpoint",
+        [
+            ("get_orders", {"ref": "CO26"}, "orders"),
+            ("get_projects", {"ref": "PJ26"}, "projects"),
+            ("get_interventions", {"ref": "FI26"}, "interventions"),
+        ],
+    )
+    async def test_list_tools_filter_on_ref_prefix(self, client, method, kwargs, endpoint):
+        """ref='X' must translate to sqlfilters (t.ref:like:'X%') on the list endpoint."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await getattr(client, method)(**kwargs)
+        assert mock_request.call_args.args[1] == endpoint
+        assert mock_request.call_args.kwargs["params"]["sqlfilters"] == "(t.ref:like:'" + kwargs["ref"] + "%')"
+
+    @pytest.mark.asyncio
+    async def test_list_tools_without_ref_send_no_sqlfilters(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = []
+            await client.get_orders()
+            await client.get_projects()
+            await client.get_interventions()
+        for call in mock_request.call_args_list:
+            assert "sqlfilters" not in call.kwargs["params"]
+
+    @pytest.mark.asyncio
+    async def test_get_documents_filters_on_filename(self, client):
+        """filename_contains filters the listed files locally (case-insensitive)."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [
+                {"name": "FA2601-0001.pdf", "fullname": "/srv/documents/facture/FA2601-0001/FA2601-0001.pdf"},
+                {"name": "factur-x.xml", "fullname": "/srv/documents/facture/FA2601-0001/factur-x.xml"},
+            ]
+            rows = await client.get_documents("invoice", ref="FA2601-0001", filename_contains="FACTUR-X")
+        assert mock_request.call_args.kwargs["params"]["ref"] == "FA2601-0001"
+        assert [r["name"] for r in rows] == ["factur-x.xml"]
+
+    @pytest.mark.asyncio
+    async def test_update_customer_passes_client_type_to_put(self, client):
+        """The thirdparty type is llx_societe.client (0=Other, 1=Customer, 2=Prospect,
+        3=Customer+Prospect); 'client' must reach the PUT payload unmodified (unlike
+        'type', which update_customer maps to the customer/supplier flags)."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"id": 1}
+            await client.update_customer(1, client=2)
+        call = mock_request.call_args
+        assert call.args[0] == "PUT"
+        assert call.args[1] == "thirdparties/1"
+        assert call.kwargs["data"] == {"client": 2}
+
+    @pytest.mark.asyncio
+    async def test_batch_update_customers_returns_result_per_item(self, client):
+        """Each item gets its own entry; success carries the full updated third party."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                {"id": 12, "idprof1": "123456789", "idprof2": "12345678900012"},
+                {"id": 13, "client": 1},
+            ]
+            results = await client.batch_update_customers(
+                [
+                    {"customer_id": 12, "idprof1": "123456789", "idprof2": "12345678900012"},
+                    {"customer_id": 13, "client": 1},
+                ]
+            )
+        assert [r["customer_id"] for r in results] == [12, 13]
+        assert all(r["ok"] for r in results)
+        assert results[0]["result"]["idprof1"] == "123456789"
+        # one PUT per item, with only the sent fields in the payload
+        assert mock_request.call_count == 2
+        payloads = [c.kwargs["data"] for c in mock_request.call_args_list]
+        assert payloads[0] == {"idprof1": "123456789", "idprof2": "12345678900012"}
+        assert payloads[1] == {"client": 1}
+
+    @pytest.mark.asyncio
+    async def test_batch_update_customers_continues_after_item_error(self, client):
+        """A failing item yields ok=False with the error and does not stop the batch."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                {"id": 1, "name": "A"},
+                DolibarrAPIError("Not found", status_code=404),
+                {"id": 3, "name": "C"},
+            ]
+            results = await client.batch_update_customers(
+                [{"customer_id": 1, "name": "A"}, {"customer_id": 2, "name": "B"}, {"customer_id": 3, "name": "C"}]
+            )
+        assert [r["ok"] for r in results] == [True, False, True]
+        assert results[1]["error"]["status_code"] == 404
+        assert results[2]["result"]["name"] == "C"
+
+    @pytest.mark.asyncio
+    async def test_batch_update_customers_rejects_unknown_field_before_http(self, client):
+        """Allowlist enforced on ALL items before any HTTP call (no partial batch)."""
+        with patch.object(client, "request") as mock_request:
+            with pytest.raises(ValueError, match="Unknown fields"):
+                await client.batch_update_customers([{"customer_id": 1, "name": "A"}, {"customer_id": 2, "admin": 1}])
+            mock_request.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_batch_update_customers_requires_customer_id(self, client):
+        with patch.object(client, "request") as mock_request:
+            with pytest.raises(ValueError, match="customer_id"):
+                await client.batch_update_customers([{"name": "no id"}])
+            mock_request.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_batch_update_customers_accepts_notes(self, client):
+        """note_private/note_public are in the batch allowlist and reach the PUT payload."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"id": 5, "note_private": "np", "note_public": "pub"}
+            results = await client.batch_update_customers([{"customer_id": 5, "note_private": "np", "note_public": "pub"}])
+        assert results[0]["ok"] is True
+        assert mock_request.call_args.kwargs["data"] == {"note_private": "np", "note_public": "pub"}
+
+    @pytest.mark.asyncio
+    async def test_get_categories_sends_type_param(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [{"id": 7, "label": "Closed in Sirene", "type": 2}]
+            rows = await client.get_categories(type="thirdparty", limit=50)
+        assert mock_request.call_args.args[1] == "categories"
+        params = mock_request.call_args.kwargs["params"]
+        assert params["type"] == "thirdparty"
+        assert params["limit"] == 50
+        assert rows[0]["label"] == "Closed in Sirene"
+
+    @pytest.mark.asyncio
+    async def test_get_categories_empty_list_returns_empty(self, client):
+        """Dolibarr answers 404 when a filtered list is empty; _get_list maps it to []."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = DolibarrAPIError("No list found", status_code=404)
+            rows = await client.get_categories()
+        assert rows == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "action, method",
+        [("add", "POST"), ("remove", "DELETE")],
+    )
+    async def test_set_thirdparty_category_endpoint(self, client, action, method):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"success": True}
+            await client.set_thirdparty_category(42, 7, action=action)
+        call = mock_request.call_args
+        assert call.args[0] == method
+        assert call.args[1] == "categories/7/objects/thirdparty/42"
+
+    @pytest.mark.asyncio
+    async def test_set_thirdparty_category_rejects_bad_action(self, client):
+        with patch.object(client, "request") as mock_request:
+            with pytest.raises(ValueError, match="action"):
+                await client.set_thirdparty_category(42, 7, action="drop")
+            mock_request.assert_not_called()
 
     # Product CRUD Tests
 
@@ -351,3 +617,54 @@ class TestMCPServerIntegration:
 if __name__ == "__main__":
     # Run tests with coverage
     pytest.main([__file__, "-v", "--cov=dolibarr_mcp", "--cov-report=term-missing"])
+
+    @pytest.mark.asyncio
+    async def test_get_customers_town_contains_filters_locally_across_pages(self, client):
+        """town_contains is a LOCAL substring filter: it finds literal '(', '%', quotes,
+        which SQL LIKE cannot match, and paginates internally until limit matches."""
+        with patch.object(client, "request") as mock_request:
+            page0 = [{"id": i, "town": "Ville (Test)" if i % 2 == 0 else "Plain"} for i in range(100)]
+            page1 = [{"id": 100, "town": 'Weird "%" Town'}]
+            mock_request.side_effect = [page0, page1, DolibarrAPIError("not found", status_code=404)]
+            rows = await client.get_customers(limit=10, town_contains="(")
+        assert len(rows) == 10  # limit of matches, not of scanned rows
+        assert all("(" in r["town"] for r in rows)
+        # auto-pagination used 0-based pages internally
+        pages_sent = [c.kwargs["params"]["page"] for c in mock_request.call_args_list]
+        assert pages_sent == [0, 1, 2]
+        # no sqlfilters involved in the local filter
+        assert all("sqlfilters" not in c.kwargs["params"] for c in mock_request.call_args_list)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("needle", ["(", "%", '"', ",", "'"])
+    async def test_get_customers_town_contains_matches_special_chars_literally(self, client, needle):
+        """Literal special characters are matched in Python, not through SQL LIKE."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [
+                {"id": 1, "town": "A (B)"},
+                {"id": 2, "town": "100% certain"},
+                {"id": 3, "town": 'Say "hi", ok'},
+                {"id": 4, "town": "O'Brien"},
+                {"id": 5, "town": "Plain"},
+            ]
+            rows = await client.get_customers(limit=100, town_contains=needle)
+        expected = {"(": [1], "%": [2], '"': [3], ",": [3], "'": [4]}[needle]
+        assert [r["id"] for r in rows] == expected
+
+    @pytest.mark.asyncio
+    async def test_get_customers_town_contains_stops_on_empty_page(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [[{"id": 1, "town": "X (Y)"}], []]
+            rows = await client.get_customers(limit=50, town_contains="(")
+        assert [r["id"] for r in rows] == [1]
+        assert mock_request.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_get_customers_town_contains_combines_with_server_filters(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = [{"id": 1, "town": "Bastia (20)"}]
+            rows = await client.get_customers(client=0, town_contains="(", sort_by="id")
+        params = mock_request.call_args.kwargs["params"]
+        assert params["sqlfilters"] == "(t.client:=:0)"
+        assert params["sortfield"] == "t.rowid"
+        assert [r["id"] for r in rows] == [1]

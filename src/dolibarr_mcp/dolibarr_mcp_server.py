@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import sys
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -24,6 +25,7 @@ from mcp.types import (
     BlobResourceContents,
     CallToolResult,
     EmbeddedResource,
+    ListToolsRequest,
     TextContent,
     Tool,
 )
@@ -72,6 +74,10 @@ def _error_result(payload: dict) -> CallToolResult:
 
 
 _APOSTROPHES = ("'", "\u2019", "\u2018")
+# Dolibarr's sqlfilters parser (forgeSQLFromUniversalSearchCriteria) matches each
+# criterion with \((field:op:[^\(\)]+)\): a parenthesis INSIDE a value makes the
+# whole filter fail with HTTP 400 "Bad syntax of the search string".
+_PARENS = ("(", ")")
 
 
 def _escape_sqlfilter(value: str) -> str:
@@ -82,14 +88,76 @@ def _escape_sqlfilter(value: str) -> str:
     (checked on Dolibarr 21), so a search for "O'BRIEN" returned 404.
     Apostrophes (straight or typographic) are replaced by the LIKE single-
     character wildcard ``_``, which matches the stored apostrophe and also
-    keeps the value from closing the quoted string.
+    keeps the value from closing the quoted string. Parentheses get the same
+    treatment: the parser forbids them inside criterion values, so a query
+    like "ACME (SARL)" would otherwise make Dolibarr reject the whole
+    sqlfilters with a 400.
     """
     for apostrophe in _APOSTROPHES:
         value = value.replace(apostrophe, "_")
+    for paren in _PARENS:
+        value = value.replace(paren, "_")
     return value
 
 
 INVOICE_LIST_MAX_LIMIT = 200
+# Static knowledge served by the ``get_docs`` tool (FR-9.8): wrapped endpoints, pagination limits, quirks.
+_SERVER_DOCS = {
+    "wrapped_endpoints": {
+        "status": "get_status, test_connection, get_docs",
+        "thirdparties": (
+            "get_customers (client/idprof2_empty/sort/fields filters), get_customer_by_id, create_customer, "
+            "update_customer, batch_update_customers, delete_customer, search_customers, search_thirdparties "
+            "(query/siren/siret), get_categories, set_thirdparty_category"
+        ),
+        "products": "get_products, get_product_by_id, create_product, update_product, delete_product, search_products_by_ref, search_products_by_label, resolve_product_ref",
+        "invoices": "get_invoices, get_invoice_by_id, create_invoice, create_invoice_draft, update_invoice, delete_invoice, add_invoice_line, update_invoice_line, delete_invoice_line, search_invoice_lines, get_invoice_payments, pay_invoice",
+        "orders": "get_orders (ref filter), get_order_by_id, create_order, update_order, delete_order",
+        "projects": "get_projects (ref filter), get_project_by_id, create_project, update_project, delete_project, search_projects, create_task, task timespent tools",
+        "contacts": "get_contacts, get_contact_by_id, create_contact, update_contact, delete_contact",
+        "users": "get_users, get_user_by_id, create_user, update_user, delete_user",
+        "documents": "get_documents (filename_contains filter), download_document, upload_document, delete_document",
+        "tickets": "get_tickets, get_ticket_by_ref, search_tickets, create_ticket, add_ticket_message, update_ticket",
+        "categories": "get_categories, set_thirdparty_category",
+        "supplier_invoices": "get_supplier_invoices, create_supplier_invoice, supplier invoice lines/validate/pay, supplier invoice templates",
+        "bank": "get_bank_accounts, get_bank_lines, get_bank_line_links, create_bank_line",
+        "social_contributions": "get_social_contributions, create/update_social_contribution, add_social_contribution_payment (skipped when the instance lacks the endpoint)",
+        "interventions": "get_interventions (ref filter), get_intervention, create_intervention, add_intervention_line",
+        "agenda": "create_agenda_event, get_agenda_event",
+        "dictionaries": "get_dictionary (payment_types, event_types, ...)",
+        "raw_passthrough": "dolibarr_raw_api (disabled unless MCP_ENABLE_RAW_API=true)",
+    },
+    "pagination": {
+        "default_limit": 100,
+        "search_default_limit": 20,
+        "invoice_list_max_limit": INVOICE_LIST_MAX_LIMIT,
+        "batch_update_max_items": 200,
+        "page_parameter_starts_at": 1,
+        "offset": "implicit: offset = (page-1) * limit — Dolibarr takes 'page' (0-based), the tools translate the 1-based page",
+        "has_more": (
+            "no flag is returned; page until a page returns fewer rows than 'limit' (or a 404 empty result) "
+            "— that means no more values"
+        ),
+        "note": "Dolibarr list endpoints number pages from 0; the tools' page parameter starts at 1 and is translated.",
+    },
+    "quirks": [
+        "update_customer returns the FULL updated third party — verify the write without a second call; "
+        "get_customer_by_id is slower than update_customer.",
+        "Send SIREN/SIRET as idprof1/idprof2, never as 'siren'/'siret': the API writes llx_societe.siren/siret "
+        "from the idprof properties only.",
+        "Thirdparty type is 'client': 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect (on create/update, "
+        "'type' maps to customer/supplier flags instead).",
+        "get_customers filters (client, idprof2_empty, sort_by/sort_order, fields) are server-side or local "
+        "projections — prefer them over loading full lists.",
+        "dolibarr_raw_api stays available as a fallback for operations without a typed tool; every call is "
+        "logged (method + endpoint only) and a recurrent endpoint becomes the next typed tool.",
+        "Search values are sanitized before going into sqlfilters: apostrophes AND parentheses become the "
+        "LIKE wildcard _ — Dolibarr's parser rejects a parenthesis inside a criterion value with HTTP 400, "
+        'so a query like "ACME (SARL)" must never reach it raw.',
+        "To review all third parties page by page, use get_customers with sort_by='id', sort_order='asc', "
+        "limit/page and a fields projection — no raw API pagination needed.",
+    ],
+}
 INVOICE_SORT_FIELDS = {"date": "t.datef", "ref": "t.ref", "id": "t.rowid"}
 INVOICE_STATUS_LABELS = {0: "draft", 1: "unpaid", 2: "paid", 3: "cancelled"}
 INVOICE_TYPE_LABELS = {0: "standard", 1: "replacement", 2: "credit_note", 3: "deposit"}
@@ -367,7 +435,7 @@ def _document_contents(downloaded: dict, modulepart: str, original_file: str, in
 
 
 RAW_API_TOOL = "dolibarr_raw_api"
-_WRITE_PREFIXES = ("create_", "update_", "delete_", "add_", "set_", "validate_", "pay_", "upload_")
+_WRITE_PREFIXES = ("create_", "update_", "delete_", "add_", "set_", "validate_", "pay_", "upload_", "batch_")
 
 
 def is_write_tool(name: str) -> bool:
@@ -384,11 +452,60 @@ def is_tool_allowed(name: str, config: Config) -> bool:
     return True
 
 
+SOCIAL_CONTRIBUTION_TOOLS = frozenset(
+    {
+        "get_social_contributions",
+        "create_social_contribution",
+        "update_social_contribution",
+        "add_social_contribution_payment",
+    }
+)
+
+# Probe results are cached for 6 hours: endpoint -> (monotonic timestamp, available).
+CAPABILITY_CACHE_TTL_SECONDS = 6 * 3600
+_capability_cache: dict[str, tuple[float, bool]] = {}
+
+
+async def _endpoint_available(endpoint: str, *, no_cache: bool = False) -> bool:
+    """Probe whether a Dolibarr endpoint exists on the configured instance.
+
+    A 404 or 501 means the API class is not shipped/active (e.g. /socialcontributions
+    before Dolibarr 25) and the endpoint is reported unavailable. Any other error is
+    treated as available (fail open) so transient failures never hide tools. Results
+    are cached for CAPABILITY_CACHE_TTL_SECONDS unless ``no_cache`` is set.
+    """
+    now = time.monotonic()
+    if not no_cache:
+        cached = _capability_cache.get(endpoint)
+        if cached is not None and now - cached[0] < CAPABILITY_CACHE_TTL_SECONDS:
+            return cached[1]
+    available = True
+    try:
+        async with DolibarrClient(Config()) as client:
+            await client.request("GET", endpoint, params={"limit": 1})
+    except DolibarrAPIError as exc:
+        if exc.status_code in (404, 501):
+            available = False
+    _capability_cache[endpoint] = (now, available)
+    return available
+
+
 @server.list_tools()
-async def handle_list_tools():
-    """List the tools allowed by the current configuration."""
+async def handle_list_tools(request: ListToolsRequest):
+    """List the tools allowed by the current configuration.
+
+    Tools whose Dolibarr endpoint does not exist on the instance (probed once, cached
+    6 hours) are hidden. The MCP spec only defines ``cursor`` on ``tools/list``, but
+    ``_meta`` accepts arbitrary keys: pass ``_meta: {"no-cache": true}`` to bypass the
+    capability cache and re-probe.
+    """
     config = Config()
-    return [tool for tool in _all_tools() if is_tool_allowed(tool.name, config)]
+    meta = request.params.meta if request is not None and request.params else None
+    no_cache = bool((meta.model_extra or {}).get("no-cache", False)) if meta else False
+    tools = [tool for tool in _all_tools() if is_tool_allowed(tool.name, config)]
+    if not await _endpoint_available("socialcontributions", no_cache=no_cache):
+        tools = [tool for tool in tools if tool.name not in SOCIAL_CONTRIBUTION_TOOLS]
+    return tools
 
 
 def _all_tools():
@@ -423,6 +540,38 @@ def _all_tools():
                     },
                 },
                 "required": ["name"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_docs",
+            description=(
+                "Server-served knowledge: Dolibarr version, the table of wrapped endpoints, pagination limits and "
+                "known quirks (e.g. update_customer returns the full updated third party; send SIREN/SIRET as "
+                "idprof1/idprof2, not 'siren'/'siret'). Call this to understand the tool surface instead of "
+                "exploring the raw API. No arguments."
+            ),
+            inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+        ),
+        Tool(
+            name="feedback",
+            description=(
+                "Report a difficulty, a missing tool or an unclear parameter. Journaled server-side as ONE JSON "
+                "line; only 'tool' and 'message' are kept, no other field is logged. Example: {\"tool\": "
+                '"get_customers", "message": "needed a filter for records without SIRET"}. Recurrent raw-API '
+                "usage reported here becomes the next typed tool."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "message": {
+                        "type": "string",
+                        "description": "What was hard, missing or unclear (max 2000 characters)",
+                        "maxLength": 2000,
+                    },
+                    "tool": {"type": "string", "description": "Tool concerned, if any"},
+                },
+                "required": ["message"],
                 "additionalProperties": False,
             },
         ),
@@ -478,8 +627,10 @@ def _all_tools():
         Tool(
             name="search_thirdparties",
             description=(
-                "Search third parties by name or alias, including supplier-only companies that "
-                "search_customers may not reach. Use kind to restrict the classification: "
+                "Search third parties by name/alias, SIREN or SIRET — including supplier-only companies that "
+                "search_customers may not reach. At least one of query/siren/siret is required. Example for "
+                'deduplication before creating a record: {"siren": "123456789"} or {"siret": '
+                '"12345678900012"} match exactly on idprof1/idprof2. Use kind to restrict the classification: '
                 "'customer', 'supplier' or 'any' (default). Apostrophes in the query are matched "
                 'via a single-character wildcard, so "O\'BRIEN" matches "O\'BRIEN".'
             ),
@@ -489,6 +640,14 @@ def _all_tools():
                     "query": {
                         "type": "string",
                         "description": "Search term for name or alias",
+                    },
+                    "siren": {
+                        "type": "string",
+                        "description": "Exact SIREN (9 digits) to look up — sent as sqlfilters on the t.siren column (the DB column behind the idprof1 API property)",
+                    },
+                    "siret": {
+                        "type": "string",
+                        "description": "Exact SIRET (14 digits) to look up — sent as sqlfilters on the t.siret column (the DB column behind the idprof2 API property)",
                     },
                     "kind": {
                         "type": "string",
@@ -502,7 +661,6 @@ def _all_tools():
                         "default": 20,
                     },
                 },
-                "required": ["query"],
                 "additionalProperties": False,
             },
         ),
@@ -683,10 +841,12 @@ def _all_tools():
         Tool(
             name="get_customers",
             description=(
-                "Get a paginated list of customers/third parties from Dolibarr, optionally filtered "
-                "by thirdparty type via 'client'. Intended for debugging or browsing. DO NOT use this "
-                "tool to search by name or alias (use the dedicated search_* tools such as "
-                "search_customers instead)."
+                "Get a paginated list of customers/third parties from Dolibarr with server-side filters. "
+                'All parameters are optional; example: {"client": 0, "idprof2_empty": true, "sort_by": "id", '
+                '"fields": ["id", "name", "idprof2"]} lists type-0 records still missing their SIRET, smallest id '
+                "first, returning only id/name/idprof2. 'client' is the thirdparty type: 0=Other, 1=Customer, "
+                "2=Prospect, 3=Customer+Prospect. 'idprof2_empty' keeps rows whose SIRET (idprof2) is empty. "
+                "DO NOT use this tool to search by name or SIREN/SIRET (use search_customers / search_thirdparties)."
             ),
             inputSchema={
                 "type": "object",
@@ -705,6 +865,60 @@ def _all_tools():
                         "type": "integer",
                         "enum": [0, 1, 2, 3],
                         "description": "Filter on thirdparty type (llx_societe.client): 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect",
+                    },
+                    "idprof2_empty": {
+                        "type": "boolean",
+                        "description": "If true, only return third parties whose SIRET (idprof2) is empty (NULL or '') — records still missing their SIRET",
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["id", "name", "client"],
+                        "description": "Sort field, sent server-side: id=t.rowid, name=t.nom, client=t.client",
+                    },
+                    "sort_order": {
+                        "type": "string",
+                        "enum": ["asc", "desc"],
+                        "description": "Sort order (default: asc)",
+                        "default": "asc",
+                    },
+                    "fields": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "id",
+                                "ref",
+                                "name",
+                                "address",
+                                "zip",
+                                "town",
+                                "client",
+                                "status",
+                                "email",
+                                "phone",
+                                "code_client",
+                                "idprof1",
+                                "idprof2",
+                            ],
+                        },
+                        "description": "Optional allowlist of fields to return per row (applied locally after fetching, to keep responses small)",
+                    },
+                    "town_contains": {
+                        "type": "string",
+                        "description": (
+                            "Local case-insensitive substring filter on the town/city — the only way to find "
+                            "literal special characters ('(', '%', quotes) that SQL LIKE cannot match. When set, "
+                            "the tool paginates internally until 'limit' matches are found; 'page' is ignored. "
+                            'Example: {"town_contains": "("} lists all third parties whose town contains a parenthesis.'
+                        ),
+                    },
+                    "ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": (
+                            "Optional list of customer IDs to re-read in ONE call (server-side filter on t.rowid). "
+                            'Example: {"ids": [12, 13, 42]} — use this instead of one get_customer_by_id per record.'
+                        ),
                     },
                 },
                 "additionalProperties": False,
@@ -763,7 +977,14 @@ def _all_tools():
         ),
         Tool(
             name="update_customer",
-            description="Update an existing customer",
+            description=(
+                "Update an existing customer/third party. Only customer_id is required; every other argument is "
+                'optional and only the sent fields are updated. Example: {"customer_id": 42, "zip": "20200", '
+                '"town": "Bastia"} fixes a postal code/city. Correctable fields: name, email, phone, address, '
+                "zip, town, status (1=Active, 0=Inactive), client (thirdparty type: 0=Other, 1=Customer, 2=Prospect, "
+                "3=Customer+Prospect), idprof1 (SIREN), idprof2 (SIRET), idprof3 (APE/NAF), idprof4-6, note_private, "
+                "note_public. The call returns the FULL updated third party, so the result can be verified without a second call."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -800,8 +1021,83 @@ def _all_tools():
                         "type": "integer",
                         "description": "Thirdparty type: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect (llx_societe.client). Send as 'client', not 'type': 'type' maps to customer/supplier.",
                     },
+                    "note_private": {
+                        "type": "string",
+                        "description": "Private/internal note (llx_societe.note_private)",
+                    },
+                    "note_public": {
+                        "type": "string",
+                        "description": "Public note (llx_societe.note_public), printed on documents",
+                    },
                 },
                 "required": ["customer_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="batch_update_customers",
+            description=(
+                "Update several customers in ONE call; returns one result entry per record. "
+                'Input: items = list of {customer_id, ...fields to update}. Example: {"items": '
+                '[{"customer_id": 12, "idprof1": "123456789", "idprof2": "12345678900012"}, '
+                '{"customer_id": 13, "client": 1}]}. Allowed fields per item (same allowlist as '
+                "update_customer): name, email, phone, address, zip, town, status, client (0=Other, "
+                "1=Customer, 2=Prospect, 3=Customer+Prospect), idprof1 (SIREN), idprof2 (SIRET), idprof3-6, "
+                "note_private, note_public. "
+                "Unknown fields are rejected before any call is made. Each result entry is "
+                "{customer_id, ok, result|error}; on success 'result' is the FULL updated third party, so "
+                "verification needs no extra call. A failing item does not stop the batch."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "maxItems": 200,
+                        "description": "Updates to apply (max 200 items), one entry per customer",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "customer_id": {
+                                    "type": "integer",
+                                    "description": "Customer ID to update (required per item)",
+                                },
+                                "name": {"type": "string", "description": "Customer name"},
+                                "email": {"type": "string", "description": "Email address"},
+                                "phone": {"type": "string", "description": "Phone number"},
+                                "address": {"type": "string", "description": "Customer address"},
+                                "town": {"type": "string", "description": "City/Town"},
+                                "zip": {"type": "string", "description": "Postal code"},
+                                "status": {
+                                    "type": "integer",
+                                    "description": "Status (1=Active, 0=Inactive)",
+                                },
+                                "idprof1": {"type": "string", "description": "SIREN (sent as idprof1, not 'siren')"},
+                                "idprof2": {"type": "string", "description": "SIRET (sent as idprof2, not 'siret')"},
+                                "idprof3": {"type": "string", "description": "APE/NAF code"},
+                                "idprof4": {"type": "string", "description": "Professional ID 4"},
+                                "idprof5": {"type": "string", "description": "Professional ID 5"},
+                                "idprof6": {"type": "string", "description": "Professional ID 6"},
+                                "client": {
+                                    "type": "integer",
+                                    "enum": [0, 1, 2, 3],
+                                    "description": "Thirdparty type: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect",
+                                },
+                                "note_private": {
+                                    "type": "string",
+                                    "description": "Private/internal note (llx_societe.note_private)",
+                                },
+                                "note_public": {
+                                    "type": "string",
+                                    "description": "Public note (llx_societe.note_public), printed on documents",
+                                },
+                            },
+                            "required": ["customer_id"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["items"],
                 "additionalProperties": False,
             },
         ),
@@ -817,6 +1113,65 @@ def _all_tools():
                     }
                 },
                 "required": ["customer_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_categories",
+            description=(
+                "List category tags (Dolibarr 'categories'), e.g. to find the id of a status tag such as "
+                "'closed in Sirene' before applying it with set_thirdparty_category. Parameters: type selects the "
+                "object family (default 'thirdparty'); query optionally filters labels locally "
+                '(case-insensitive substring). Example: {"type": "thirdparty", "query": "Sirene"}.'
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "description": "Object family the tags apply to (default: thirdparty)",
+                        "default": "thirdparty",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional label filter (case-insensitive substring, applied locally)",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of categories to return (default: 100)",
+                        "default": 100,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="set_thirdparty_category",
+            description=(
+                "Apply or remove a category tag on a customer/third party — stores status information (e.g. "
+                "'closed in Sirene') on the record itself instead of in local files. Example: "
+                '{"customer_id": 42, "category_id": 7, "action": "add"}. action=\'add\' links the tag, '
+                "'remove' unlinks it (default: add). Use get_categories to resolve a tag label to its category_id."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "customer_id": {
+                        "type": "integer",
+                        "description": "Customer/third party ID to tag",
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Category (tag) ID — see get_categories",
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "remove"],
+                        "description": "'add' links the tag, 'remove' unlinks it (default: add)",
+                        "default": "add",
+                    },
+                },
+                "required": ["customer_id", "category_id"],
                 "additionalProperties": False,
             },
         ),
@@ -2994,10 +3349,13 @@ def _all_tools():
         Tool(
             name="dolibarr_raw_api",
             description=(
-                "Low-level escape hatch to call any Dolibarr REST endpoint directly. "
-                "Use this ONLY if there is no dedicated high-level tool available for your use case. "
-                "You must pass a valid Dolibarr API path and parameters yourself; the server does not validate them. "
-                "Incorrect usage can cause errors or side effects (such as creating or deleting unexpected data)."
+                "Documented fallback: low-level escape hatch to call any Dolibarr REST endpoint directly, for "
+                "operations no typed tool covers yet (uncovered modules, extrafields, one-offs). Prefer the typed "
+                "tools first — every call here is journaled server-side (method + endpoint only) and a recurrent "
+                "endpoint becomes the next typed tool. Pass confirmation_reason with a short human-readable "
+                "justification; it is logged with the call. You must pass a valid Dolibarr API path and parameters "
+                "yourself; the server does not validate them. Incorrect usage can cause errors or side effects "
+                "(such as creating or deleting unexpected data). Disabled unless MCP_ENABLE_RAW_API=true."
             ),
             inputSchema={
                 "type": "object",
@@ -3018,6 +3376,11 @@ def _all_tools():
                     "data": {
                         "type": "object",
                         "description": "Request payload for POST/PUT requests",
+                    },
+                    "confirmation_reason": {
+                        "type": "string",
+                        "description": "Short human-readable justification for this raw call (logged server-side, max 500 chars)",
+                        "maxLength": 500,
                     },
                 },
                 "required": ["method", "endpoint"],
@@ -3064,6 +3427,24 @@ async def handle_call_tool(name: str, arguments: dict):
             elif name == "get_dictionary":
                 result = await client.get_dictionary(arguments["name"])
 
+            elif name == "get_docs":
+                status = await client.get_status()
+                version = None
+                if isinstance(status, dict):
+                    success = status.get("success")
+                    if isinstance(success, dict):
+                        version = success.get("dolibarr_version")
+                    if version is None:
+                        version = status.get("dolibarr_version")
+                result = {"dolibarr_version": version, "server_version": __version__, **_SERVER_DOCS}
+
+            elif name == "feedback":
+                # Only the two declared fields are journaled; anything else in arguments is ignored.
+                message = str(arguments["message"])[:2000]
+                tool = arguments.get("tool")
+                logging.getLogger(__name__).info("client_feedback %s", json.dumps({"tool": tool, "message": message}))
+                result = {"status": "logged", "note": "One JSON line journaled server-side (tool + message only)."}
+
             # Search Tools
             elif name == "search_products_by_ref":
                 ref_prefix = _escape_sqlfilter(arguments["ref_prefix"])
@@ -3087,12 +3468,24 @@ async def handle_call_tool(name: str, arguments: dict):
                 )
 
             elif name == "search_thirdparties":
-                query = _escape_sqlfilter(arguments["query"])
+                query_text = arguments.get("query")
+                siren = arguments.get("siren")
+                siret = arguments.get("siret")
+                if not (query_text or siren or siret):
+                    raise ValueError("Provide at least one of query, siren or siret")
                 kind = arguments.get("kind", "any")
                 limit = arguments.get("limit", 20)
                 if kind not in ("customer", "supplier", "any"):
                     raise ValueError(f"Invalid kind: {kind!r} (expected customer, supplier or any)")
-                sqlfilters = f"((t.nom:like:'%{query}%') OR (t.name_alias:like:'%{query}%'))"
+                conditions = []
+                if query_text:
+                    escaped = _escape_sqlfilter(str(query_text))
+                    conditions.append(f"((t.nom:like:'%{escaped}%') OR (t.name_alias:like:'%{escaped}%'))")
+                if siren:
+                    conditions.append(f"(t.siren:=:'{_escape_sqlfilter(str(siren))}')")
+                if siret:
+                    conditions.append(f"(t.siret:=:'{_escape_sqlfilter(str(siret))}')")
+                sqlfilters = " AND ".join(conditions)
                 if kind == "customer":
                     sqlfilters += " AND (t.client:!=:0)"
                 elif kind == "supplier":
@@ -3149,8 +3542,22 @@ async def handle_call_tool(name: str, arguments: dict):
                 client_type = arguments.get("client")
                 if client_type is not None and client_type not in (0, 1, 2, 3):
                     raise ValueError(f"Invalid client: {client_type!r} (expected 0, 1, 2 or 3)")
+                sort_by = arguments.get("sort_by")
+                if sort_by is not None and sort_by not in ("id", "name", "client"):
+                    raise ValueError(f"Invalid sort_by: {sort_by!r} (expected id, name or client)")
+                sort_order = arguments.get("sort_order", "asc")
+                if sort_order not in ("asc", "desc"):
+                    raise ValueError(f"Invalid sort_order: {sort_order!r} (expected asc or desc)")
                 result = await client.get_customers(
-                    limit=arguments.get("limit", 100), page=arguments.get("page", 1), client=client_type
+                    limit=arguments.get("limit", 100),
+                    page=arguments.get("page", 1),
+                    client=client_type,
+                    idprof2_empty=arguments.get("idprof2_empty"),
+                    sort_by=sort_by,
+                    sort_order=sort_order,
+                    fields=arguments.get("fields"),
+                    town_contains=arguments.get("town_contains"),
+                    ids=arguments.get("ids"),
                 )
 
             elif name == "get_customer_by_id":
@@ -3163,8 +3570,27 @@ async def handle_call_tool(name: str, arguments: dict):
                 customer_id = arguments.pop("customer_id")
                 result = await client.update_customer(customer_id, **arguments)
 
+            elif name == "batch_update_customers":
+                result = await client.batch_update_customers(arguments["items"])
+
             elif name == "delete_customer":
                 result = await client.delete_customer(arguments["customer_id"])
+
+            elif name == "get_categories":
+                categories = await client.get_categories(
+                    type=arguments.get("type", "thirdparty"), limit=arguments.get("limit", 100)
+                )
+                label_query = arguments.get("query")
+                if label_query:
+                    needle = str(label_query).lower()
+                    categories = [c for c in categories if needle in str(c.get("label", "")).lower()]
+                result = categories
+
+            elif name == "set_thirdparty_category":
+                action = arguments.get("action", "add")
+                if action not in ("add", "remove"):
+                    raise ValueError(f"Invalid action: {action!r} (expected add or remove)")
+                result = await client.set_thirdparty_category(arguments["customer_id"], arguments["category_id"], action=action)
 
             # Product Management
             elif name == "get_products":
@@ -3705,6 +4131,18 @@ async def handle_call_tool(name: str, arguments: dict):
 
             # Raw API Access
             elif name == "dolibarr_raw_api":
+                confirmation_reason = arguments.pop("confirmation_reason", None)
+                # FR-9.9: journal identifiers only — method + endpoint path (+ reason), never params/data payloads.
+                logging.getLogger(__name__).warning(
+                    "raw_api_call %s",
+                    json.dumps(
+                        {
+                            "method": arguments.get("method"),
+                            "endpoint": arguments.get("endpoint"),
+                            "confirmation_reason": str(confirmation_reason)[:500] if confirmation_reason else None,
+                        }
+                    ),
+                )
                 result = await client.dolibarr_raw_api(**arguments)
 
             else:

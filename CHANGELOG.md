@@ -50,6 +50,76 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 - `get_customers` accepts an optional `client` filter (0=Other, 1=Customer, 2=Prospect,
   3=Customer+Prospect), sent to Dolibarr as `sqlfilters=(t.client:=:N)` on `GET /thirdparties`.
 
+- `get_customers` accepts new optional filters, all combinable with `client` (FR-9.1):
+  `idprof2_empty=true` keeps only rows whose SIRET (`idprof2`) is NULL or '' (`sqlfilters`
+  `(t.idprof2:is:null) OR (t.idprof2:='')`); `sort_by` (`id`|`name`|`client`) with `sort_order`
+  (`asc`|`desc`) is sent server-side as `sortfield`/`sortorder`; `fields` is an allowlist (`id`, `ref`,
+  `name`, `address`, `zip`, `town`, `client`, `status`, `email`, `phone`, `code_client`, `idprof1`,
+  `idprof2`) projected locally to keep responses small. All new parameters are optional — existing calls
+  are unchanged.
+
+- `update_customer` description now documents the explicit allowlist of correctable fields (FR-9.3):
+  `name`, `email`, `phone`, `address`, `zip`, `town`, `status`, `client`, `idprof1`-`idprof6` — enforced
+  by `additionalProperties: false` — and notes that the call returns the full updated third party for
+  verification without a second call. CRM data errors (wrong zip/town, misspelled name) can now be fixed
+  without the raw API.
+
+- `batch_update_customers(items)` updates several third parties in one call (FR-9.5): each item is
+  `{customer_id, ...allowlisted fields}` (same allowlist as `update_customer`), all items are validated
+  before any HTTP call, and the result is one entry per record — `{customer_id, ok, result|error}` —
+  where `result` is the full updated third party (verification without a second call). A failing item
+  does not stop the batch. Registered as a write tool (`batch_` prefix), hidden in `MCP_READ_ONLY`.
+
+- `search_thirdparties` accepts optional `siren` and `siret` exact-match criteria (FR-9.2), sent as
+  escaped `sqlfilters` on `t.idprof1`/`t.idprof2` and ANDed with `query`/`kind`. At least one of `query`,
+  `siren`, `siret` is required — the SIREN/SIRET lookup is the deduplication step before creating any
+  record. `query`-only calls are unchanged.
+
+- Category tagging (FR-9.4): `get_categories(type=thirdparty, query?)` lists tags (optional local label
+  filter) and `set_thirdparty_category(customer_id, category_id, action=add|remove)` links/unlinks a tag
+  on a third party via `POST|DELETE /categories/{id}/objects/thirdparty/{customer_id}`. Status
+  information (e.g. "closed in Sirene") now lives on the record itself instead of in local files.
+  `set_thirdparty_category` is a write tool, hidden in `MCP_READ_ONLY`.
+
+- Server-served knowledge (FR-9.8): `get_docs` returns the Dolibarr version, the table of wrapped
+  endpoints, pagination limits and known quirks (update_customer returns the full third party;
+  SIREN/SIRET go as idprof1/idprof2); `feedback(message, tool?)` journals one JSON line per client
+  difficulty — only the two declared fields are logged, message truncated at 2000 chars.
+
+- `dolibarr_raw_api` (FR-9.9/9.10): every call is journaled server-side with method + endpoint path only
+  — `params`/`data` payloads are never logged — plus an optional `confirmation_reason` (max 500 chars)
+  that is logged with the call. The description now documents the raw API as the fallback for operations
+  without a typed tool; a recurrent raw endpoint becomes the next typed tool. Required arguments
+  unchanged.
+
+- sqlfilters hardening (client feedback "sqlfilters refuse les parenthèses"): `_escape_sqlfilter` now
+  also maps parentheses to the LIKE wildcard `_`. Dolibarr's parser (identical on 21.0.0 and 24.0.4)
+  accepts grouping parentheses and AND/OR, but forbids a parenthesis inside a criterion value — a search
+  like "ACME (SARL)" made the whole filter fail with HTTP 400, pushing clients to raw-API pagination.
+  Typed pagination via `get_customers` (`sort_by`/`sort_order`/`fields`/`limit`/`page`) covers the review
+  workflow.
+
+- sqlfilters fixes verified against the real parser on Dolibarr 21.0.0 (CI): criterion syntax is
+  `(field:op:'value')` with TWO colons — the `idprof2_empty` filter used `(t.idprof2:='')` and made the
+  whole combined filter fail with 400 "Bad syntax of the search string"; grouping parentheses and OR are
+  accepted, only a parenthesis inside a value is refused. `idprof2_empty` now uses
+  `((t.siret:is:null) OR (t.siret:=:''))` and `search_thirdparties` siren/siret filter on
+  `t.siren`/`t.siret` (real `llx_societe` columns on 21.0.0 and 24.0.4; `idprof1`/`idprof2` are API
+  property names only and returned 503 "Unknown column").
+
+- `get_customers` accepts `town_contains` (FR-9.1): a LOCAL case-insensitive substring filter on the
+  town, with internal auto-pagination (max 50 upstream pages, `page` ignored). This is the answer to
+  "find all towns containing '('": SQL LIKE cannot match a literal '(' (400 in sqlfilters) or '%'
+  (wildcard), while `,` and `"` pass through safely — verified against Dolibarr 21.0.0's parser. A
+  literal '(', '%', quote or comma in a town is found exactly. `get_docs` now also documents the
+  pagination contract: `limit` + 1-based `page` (offset = (page-1)\*limit), no has_more flag — page until
+  a page returns fewer rows than `limit` or a 404.
+
+- Test guard against the client report "get_docs is not exposed": every tool registered in `_all_tools()`
+  must be listed by `tools/list` under the default config (only `dolibarr_raw_api` is intentionally
+  hidden unless `MCP_ENABLE_RAW_API=true`), the FR-9 tools must be in that listing, and every registered
+  tool must have a dispatch branch in `handle_call_tool` (no "Unknown tool" answer).
+
 - `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
   which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
   customer/supplier flags (`client`/`fournisseur`), a different semantic.

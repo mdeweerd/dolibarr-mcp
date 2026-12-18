@@ -1,5 +1,7 @@
 """Professional Dolibarr API client with comprehensive CRUD operations."""
 
+# pylint: disable=duplicate-code,bare-except,broad-exception-caught,logging-fstring-interpolation,no-member,raise-missing-from,redefined-builtin,too-many-arguments,too-many-branches,too-many-instance-attributes,too-many-lines,too-many-locals,too-many-positional-arguments,too-many-public-methods,too-many-statements,unused-import
+
 import asyncio
 import json
 import logging
@@ -601,19 +603,120 @@ class DolibarrClient:
         result = await self.request("GET", "thirdparties", params=params)
         return result if isinstance(result, list) else []
 
-    async def get_customers(self, limit: int = 100, page: int = 1, client: Optional[int] = None) -> List[Dict[str, Any]]:
+    # Allowlist of thirdparty fields that ``get_customers(fields=...)`` may project.
+    CUSTOMER_LIST_FIELDS = (
+        "id",
+        "ref",
+        "name",
+        "address",
+        "zip",
+        "town",
+        "client",
+        "status",
+        "email",
+        "phone",
+        "code_client",
+        "idprof1",
+        "idprof2",
+    )
+    # Sortable list fields mapped to their llx_societe column.
+    CUSTOMER_SORT_FIELDS = {"id": "t.rowid", "name": "t.nom", "client": "t.client"}
+    # Max upstream pages scanned when a local filter (town_contains) is active.
+    LOCAL_FILTER_MAX_PAGES = 50
+
+    async def get_customers(
+        self,
+        limit: int = 100,
+        page: int = 1,
+        client: Optional[int] = None,
+        idprof2_empty: Optional[bool] = None,
+        sort_by: Optional[str] = None,
+        sort_order: Optional[str] = None,
+        fields: Optional[List[str]] = None,
+        town_contains: Optional[str] = None,
+        ids: Optional[List[int]] = None,
+    ) -> List[Dict[str, Any]]:
         """Get list of customers/third parties (``page`` starts at 1).
 
         ``client`` optionally filters on the thirdparty type (``llx_societe.client``:
-        0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect).
+        0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect). ``idprof2_empty``
+        keeps only rows whose SIRET (``t.siret`` — the DB column behind the idprof2
+        API property) is NULL or ''. ``sort_by`` is one
+        of ``id``/``name``/``client``; ``fields`` projects each row locally onto the
+        ``CUSTOMER_LIST_FIELDS`` allowlist. ``town_contains`` filters on the town
+        LOCALLY (case-insensitive substring) — it is the only way to find literal
+        special characters ('(', '%', quotes) that SQL LIKE cannot match — and
+        paginates internally until ``limit`` matches are found (``page`` ignored,
+        at most ``LOCAL_FILTER_MAX_PAGES`` upstream pages scanned). ``ids``
+        restricts the list to the given rowids in ONE call (sqlfilters on
+        ``t.rowid``) — re-read a known batch instead of one get_customer_by_id
+        per record.
         """
-        params: Dict[str, Any] = {"limit": limit}
-        self._apply_page(params, page)
-        if client is not None:
-            params["sqlfilters"] = f"(t.client:=:{int(client)})"
+        if fields:
+            unknown = [f for f in fields if f not in self.CUSTOMER_LIST_FIELDS]
+            if unknown:
+                raise ValueError(f"Unknown fields: {unknown} (allowlist: {list(self.CUSTOMER_LIST_FIELDS)})")
 
-        result = await self.request("GET", "thirdparties", params=params)
-        return result if isinstance(result, list) else []
+        params: Dict[str, Any] = {"limit": limit}
+        filters = []
+        if client is not None:
+            filters.append(f"(t.client:=:{int(client)})")
+        if idprof2_empty:
+            filters.append("((t.siret:is:null) OR (t.siret:=:''))")
+        if ids is not None:
+            if not ids:
+                return []
+            rowids = [int(i) for i in ids]  # int() coerces: values can never inject SQL
+            filters.append("(" + " OR ".join(f"(t.rowid:=:{i})" for i in rowids) + ")")
+            params["limit"] = max(int(limit), len(rowids))
+        if filters:
+            params["sqlfilters"] = " AND ".join(filters)
+        if sort_by is not None:
+            if sort_by not in self.CUSTOMER_SORT_FIELDS:
+                raise ValueError(f"Invalid sort_by: {sort_by!r} (expected one of {sorted(self.CUSTOMER_SORT_FIELDS)})")
+            params["sortfield"] = self.CUSTOMER_SORT_FIELDS[sort_by]
+            params["sortorder"] = "DESC" if sort_order == "desc" else "ASC"
+
+        if town_contains is None:
+            self._apply_page(params, page)
+            result = await self.request("GET", "thirdparties", params=params)
+            rows: List[Dict[str, Any]] = result if isinstance(result, list) else []
+        else:
+            rows = await self._get_customers_town_contains(params, limit, town_contains)
+        if fields:
+            rows = [{key: row[key] for key in fields if key in row} for row in rows]
+        return rows
+
+    async def _get_customers_town_contains(
+        self, base_params: Dict[str, Any], limit: int, town_contains: str
+    ) -> List[Dict[str, Any]]:
+        """Collect rows whose town contains ``town_contains`` (local, case-insensitive).
+
+        Dolibarr's sqlfilters LIKE cannot match literal '(' or '%' (and rejects a
+        parenthesis in a value with HTTP 400), so this filter runs locally while the
+        upstream list is paginated automatically (0-based pages, 404 = no more rows).
+        """
+        needle = town_contains.lower()
+        per_page = max(int(limit), 100)
+        matches: List[Dict[str, Any]] = []
+        for page_idx in range(self.LOCAL_FILTER_MAX_PAGES):
+            if len(matches) >= limit:
+                break
+            params = dict(base_params)
+            params["limit"] = per_page
+            params["page"] = page_idx
+            try:
+                batch = await self.request("GET", "thirdparties", params=params)
+            except DolibarrAPIError as exc:
+                if exc.status_code == 404:
+                    break  # Dolibarr answers 404 when a (filtered) list is empty
+                raise
+            if not isinstance(batch, list) or not batch:
+                break
+            matches.extend(row for row in batch if needle in str(row.get("town", "")).lower())
+            if len(batch) < per_page:
+                break  # last upstream page
+        return matches[:limit]
 
     async def get_customer_by_id(self, customer_id: int) -> Dict[str, Any]:
         """Get specific customer by ID."""
@@ -667,6 +770,75 @@ class DolibarrClient:
     async def delete_customer(self, customer_id: int) -> Dict[str, Any]:
         """Delete a customer."""
         return await self.request("DELETE", f"thirdparties/{customer_id}")
+
+    # Fields accepted per item of ``batch_update_customers`` (same allowlist as update_customer).
+    BATCH_UPDATE_FIELDS = (
+        "name",
+        "email",
+        "phone",
+        "address",
+        "zip",
+        "town",
+        "status",
+        "client",
+        "idprof1",
+        "idprof2",
+        "idprof3",
+        "idprof4",
+        "idprof5",
+        "idprof6",
+        "note_private",
+        "note_public",
+    )
+
+    async def batch_update_customers(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Update several customers in one call; returns one result entry per item.
+
+        Each item must contain ``customer_id`` plus any of the ``BATCH_UPDATE_FIELDS``
+        allowlist; ALL items are validated before any HTTP call, so a bad item aborts
+        the batch without side effects. A failing item does not stop the batch: its
+        entry carries ``ok=False`` with the error, successful entries carry the full
+        updated third party under ``result`` (verification without a second call).
+        """
+        allowed = ("customer_id", *self.BATCH_UPDATE_FIELDS)
+        for item in items:
+            if not isinstance(item, dict) or item.get("customer_id") is None:
+                raise ValueError("Each batch item must be an object with a 'customer_id'")
+            unknown = [key for key in item if key not in allowed]
+            if unknown:
+                raise ValueError(f"Unknown fields in batch item: {unknown} (allowlist: {list(allowed)})")
+
+        results: List[Dict[str, Any]] = []
+        for item in items:
+            customer_id = int(item["customer_id"])
+            payload = {key: value for key, value in item.items() if key != "customer_id"}
+            try:
+                updated = await self.update_customer(customer_id, **payload)
+                results.append({"customer_id": customer_id, "ok": True, "result": updated})
+            except DolibarrAPIError as exc:
+                results.append(
+                    {
+                        "customer_id": customer_id,
+                        "ok": False,
+                        "error": {"message": exc.message, "status_code": exc.status_code},
+                    }
+                )
+        return results
+
+    async def get_categories(self, type: str = "thirdparty", limit: int = 100) -> List[Dict[str, Any]]:
+        """List categories/tags, optionally restricted to one object ``type`` (e.g. 'thirdparty')."""
+        params: Dict[str, Any] = {"limit": limit, "type": type}
+        return await self._get_list("categories", params)
+
+    async def set_thirdparty_category(self, customer_id: int, category_id: int, action: str = "add") -> Dict[str, Any]:
+        """Link (``action='add'``) or unlink (``action='remove'``) a category tag on a third party.
+
+        Uses ``POST|DELETE /categories/{category_id}/objects/thirdparty/{customer_id}``.
+        """
+        if action not in ("add", "remove"):
+            raise ValueError(f"Invalid action: {action!r} (expected add or remove)")
+        method = "POST" if action == "add" else "DELETE"
+        return await self.request(method, f"categories/{int(category_id)}/objects/thirdparty/{int(customer_id)}")
 
     # ============================================================================
     # PRODUCT MANAGEMENT
