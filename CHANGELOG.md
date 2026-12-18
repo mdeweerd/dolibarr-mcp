@@ -20,6 +20,16 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   `validate_proposal`. Dates are given as `YYYY-MM-DD`; `update_proposal` keeps the validity period,
   which Dolibarr otherwise resets to its default on every header update.
 
+- New `pay_vat` tool: records a VAT (CA3) payment via the REST API only,
+  `POST /vatpayments/{declaration_id}/payments` (Dolibarr >= 25, PR #39088 + #40767). The tool is only
+  listed when the server actually exposes the `/vatpayments` route (probed once and cached); on Dolibarr
+  24 it is not proposed at all. Single server-side transaction writing the payment (`llx_payment_vat`)
+  and its bank line (`llx_bank`); the declaration is marked paid when fully settled. Arguments:
+  `declaration_id`, `amount`, `datepaye`, `payment_type_id`, `accountid`, optional `num_payment`, `note`,
+  `closepaidvat`. Dolibarr error bodies (400/404) are relayed verbatim; on Dolibarr 24 the missing route
+  surfaces as Dolibarr's own 404. Treated as a write tool (hidden when `MCP_READ_ONLY`). See
+  `docs/tva-payment-without-ui.md`.
+
 - Pre-commit configuration (`.pre-commit-config.yaml`): mdformat, pre-commit-hooks, yamllint, codespell,
   pyupgrade, bandit, autoflake, black, isort, flake8, pylint and mypy, every hook pinned by commit SHA.
   Enable locally with `pre-commit install`. Contributed by mdeweerd (#15 to #28).

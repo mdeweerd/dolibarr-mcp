@@ -2,6 +2,8 @@
 
 # pylint: disable=duplicate-code,f-string-without-interpolation,no-member
 
+# pylint: disable=duplicate-code,f-string-without-interpolation,no-member
+
 import os
 import sys
 from typing import List

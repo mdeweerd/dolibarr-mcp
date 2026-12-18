@@ -2,12 +2,14 @@
 
 # pylint: disable=duplicate-code,bare-except,broad-exception-caught,logging-fstring-interpolation,no-member,raise-missing-from,redefined-builtin,too-many-arguments,too-many-branches,too-many-instance-attributes,too-many-lines,too-many-locals,too-many-positional-arguments,too-many-public-methods,too-many-statements,unused-import
 
+# pylint: disable=duplicate-code,bare-except,broad-exception-caught,logging-fstring-interpolation,no-member,raise-missing-from,redefined-builtin,too-many-arguments,too-many-branches,too-many-instance-attributes,too-many-lines,too-many-locals,too-many-positional-arguments,too-many-public-methods,too-many-statements,unused-import
+
 import asyncio
 import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -28,7 +30,7 @@ class DolibarrAPIError(Exception):
 
 
 class DolibarrValidationError(DolibarrAPIError):
-    """Raised for client-side validation failures before hitting the API."""
+    """Raised for validation failures (client-side pre-checks or HTTP 400 from Dolibarr)."""
 
 
 class DolibarrClient:
@@ -205,6 +207,69 @@ class DolibarrClient:
             "timestamp": self._now_iso(),
         }
 
+    @staticmethod
+    def _parse_dolibarr_error_fields(message: str) -> Tuple[List[str], List[Dict[str, str]]]:
+        """Derive missing/invalid fields from the real Dolibarr message.
+
+        Splits on the markers emitted by Dolibarr validation:
+        "X field missing", "X must be keyed by ...", "Payment error",
+        "Add payment to bank error". No field name is ever guessed.
+        """
+        if not message:
+            return [], []
+        missing = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s+field\s+missing", message)
+        invalid: List[Dict[str, str]] = []
+        keyed = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s+must\s+be\s+keyed\s+by", message)
+        if keyed:
+            invalid.append({"field": keyed.group(1), "message": message})
+        if "Payment error" in message:
+            invalid.append({"field": "payment", "message": message})
+        if "Add payment to bank error" in message:
+            invalid.append({"field": "bank_payment", "message": message})
+        return missing, invalid
+
+    def _build_api_error(
+        self,
+        endpoint: str,
+        status: int,
+        reason: str,
+        response_text: str,
+        response_data: Any,
+    ) -> Dict[str, Any]:
+        """Build an error payload that preserves the original Dolibarr response verbatim.
+
+        The Dolibarr body (error.code / error.message at minimum) is returned as-is;
+        the exact received text is always attached. missing_fields / invalid_fields
+        are filled from the real Dolibarr message, never from a generic text.
+        """
+        if isinstance(response_data, dict):
+            error_data = dict(response_data)
+        else:
+            error_data = {"raw_response": response_text}
+
+        dolibarr_message = self._upstream_message(response_data) or ""
+        if dolibarr_message:
+            error_data["message"] = dolibarr_message
+        elif "message" not in error_data:
+            error_data["message"] = f"HTTP {status}: {reason}"
+
+        # Always attach the exact text received from Dolibarr.
+        error_data["dolibarr_raw_response"] = response_text
+        error_data["status"] = status
+        error_data["endpoint"] = f"/{endpoint.lstrip('/')}"
+        error_data["timestamp"] = self._now_iso()
+
+        missing, invalid = self._parse_dolibarr_error_fields(dolibarr_message)
+        if not error_data.get("missing_fields"):
+            error_data["missing_fields"] = missing
+        if not error_data.get("invalid_fields"):
+            error_data["invalid_fields"] = invalid
+
+        if status >= 500:
+            error_data["correlation_id"] = self._generate_correlation_id()
+
+        return error_data
+
     def _apply_aliases(self, payload: Dict[str, Any], aliases: Dict[str, List[str]]) -> None:
         """Promote alias fields to canonical names."""
         for target, options in aliases.items():
@@ -327,7 +392,8 @@ class DolibarrClient:
                     # Handle error responses: for every HTTP status >= 400, keep
                     # Dolibarr's raw error JSON (status, code, message, details)
                     # verbatim and add correlation_id/endpoint on top, so the
-                    # caller always sees the server's own cause.
+                    # caller always sees the server's own cause. The exact
+                    # received text is always attached as dolibarr_raw_response.
                     if response.status >= 400:
                         correlation_id = self._generate_correlation_id()
                         error_data = self._build_http_error(
@@ -337,10 +403,12 @@ class DolibarrClient:
                             response_data=response_data,
                             correlation_id=correlation_id,
                         )
+                        error_data["dolibarr_raw_response"] = response_text
 
                         if response.status == 400:
                             # Keep the normalized wrapper fields when Dolibarr sent
-                            # them, plus the legacy "ref" heuristic.
+                            # them; otherwise derive them from the real Dolibarr
+                            # message, plus the legacy "ref" heuristic.
                             missing: List[str] = []
                             invalid: List[Dict[str, str]] = []
                             if isinstance(response_data, dict):
@@ -348,7 +416,10 @@ class DolibarrClient:
                                     missing = response_data.get("missing_fields") or []
                                 if "invalid_fields" in response_data:
                                     invalid = response_data.get("invalid_fields") or []
-                                if not missing and "ref" in str(error_data.get("message") or "").lower():
+                            if not missing and not invalid:
+                                message = str(error_data.get("message") or "")
+                                missing, invalid = self._parse_dolibarr_error_fields(message)
+                                if not missing and "ref" in message.lower():
                                     missing.append("ref")
                             error_data["missing_fields"] = missing
                             error_data["invalid_fields"] = invalid
@@ -369,7 +440,7 @@ class DolibarrClient:
                                 "Server error %s for %s (correlation_id=%s): %s",
                                 response.status,
                                 endpoint,
-                                correlation_id,
+                                error_data.get("correlation_id"),
                                 response_text[:500],
                             )
 
@@ -2855,6 +2926,90 @@ class DolibarrClient:
         if note:
             payload["note"] = str(note)
         return await self.request("POST", f"socialcontributions/{contribution_id}/payments", data=payload)
+
+    # ============================================================================
+    # VAT PAYMENTS (API only)
+    # ============================================================================
+
+    async def pay_vat(
+        self,
+        declaration_id: int,
+        amount: float,
+        datepaye: Any,
+        payment_type_id: int,
+        accountid: int,
+        num_payment: Optional[str] = None,
+        note: Optional[str] = None,
+        closepaidvat: int = 1,
+    ) -> Dict[str, Any]:
+        """Record a payment on a VAT declaration via POST /vatpayments/{id}/payments.
+
+        API-only (requires Dolibarr >= 25, endpoint added by PR #39088 and fixed by
+        PR #40767). The endpoint writes the payment (llx_payment_vat) and its bank
+        line (llx_bank) in a single transaction and marks the declaration paid when
+        fully settled. Dolibarr error bodies (400/404) are relayed verbatim by
+        _make_request.
+
+        @param declaration_id  llx_tva.rowid of the VAT declaration ({id} in the URL)
+        @param amount          payment amount, positive (the bank line is signed negative server-side)
+        @param datepaye       unix timestamp or 'YYYY-MM-DD' (taken at noon, as the UI form)
+        @param payment_type_id llx_c_paiement id (VIR=2, PRE=3, CB=6 on this instance)
+        @param accountid       bank account id (llx_bank_account.rowid), required when bank module is on
+        @param num_payment     optional payment reference (stored as num_chq on the bank line)
+        @param note            optional note
+        @param closepaidvat    1 (default) to set llx_tva.paye=1 when fully paid, 0 otherwise
+        """
+        if not isinstance(declaration_id, int) or declaration_id <= 0:
+            raise DolibarrValidationError(
+                message="declaration_id must be a positive integer",
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=f"vatpayments/{declaration_id}/payments",
+                    message="declaration_id must be a positive integer",
+                ),
+            )
+        if not isinstance(amount, (int, float)) or isinstance(amount, bool) or amount <= 0:
+            raise DolibarrValidationError(
+                message="amount must be a positive number",
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=f"vatpayments/{declaration_id}/payments",
+                    message="amount must be a positive number",
+                ),
+            )
+        if isinstance(datepaye, str):
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?", datepaye):
+                raise DolibarrValidationError(
+                    message="datepaye must be a unix timestamp or a date YYYY-MM-DD",
+                    status_code=400,
+                    response_data=self._build_validation_error(
+                        endpoint=f"vatpayments/{declaration_id}/payments",
+                        message="datepaye must be a unix timestamp or a date YYYY-MM-DD",
+                    ),
+                )
+        elif not isinstance(datepaye, int) or isinstance(datepaye, bool) or datepaye <= 0:
+            raise DolibarrValidationError(
+                message="datepaye must be a unix timestamp or a date YYYY-MM-DD",
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=f"vatpayments/{declaration_id}/payments",
+                    message="datepaye must be a unix timestamp or a date YYYY-MM-DD",
+                ),
+            )
+
+        payload: Dict[str, Any] = {
+            "datepaye": datepaye,
+            "amount": amount,
+            "paiementtype": payment_type_id,
+            "accountid": accountid,
+            "closepaidvat": closepaidvat,
+        }
+        if num_payment is not None:
+            payload["num_payment"] = num_payment
+        if note is not None:
+            payload["note"] = note
+
+        return await self.request("POST", f"vatpayments/{declaration_id}/payments", data=payload)
 
     # ============================================================================
     # RAW API CALL
