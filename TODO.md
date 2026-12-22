@@ -5,6 +5,10 @@ recorded in git history and CHANGELOG.md).
 
 ## In progress
 
+- [ ] FR-9.11 — third-party category feature: `get_thirdparties_by_category` tool + `set_thirdparty_category`
+  fix (resolve category object type `customer`/`supplier` instead of invalid literal `thirdparty`).
+  Mocked unit tests for type resolution, read/write endpoints, invalid type/action guards, dispatch.
+
 - [ ] FR-12 — `list_unpaid_invoices` (customer+supplier, typed filters incl. date range, minimal output),
   English trigger vocabulary in back-office tool descriptions, `fk_soc`→`socid` fallback in all
   summarize helpers. Selftests for each. One commit + one PR per FR (12.1, 12.2, 12.3).

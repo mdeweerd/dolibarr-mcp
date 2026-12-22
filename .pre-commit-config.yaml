@@ -75,7 +75,7 @@ repos:
     rev: be256dab724687e8c3d7d6f52c1b263e2de6d439  # v1.0.6
     hooks:
       - id: python-bandit-vulnerability-check
-        args: [--recursive, ., --skip, 'B101,B104,B110']
+        args: [--recursive, ., --skip, 'B101,B104,B110', --configfile, pyproject.toml]
   - repo: https://github.com/PyCQA/autoflake
     rev: 6d9dd2716540ab776f29c7b896cd3052ef4619b2  # v2.4.0
     hooks:

@@ -44,7 +44,14 @@ def test_write_tool_detection():
         "dolibarr_raw_api",
     ]:
         assert srv.is_write_tool(name), name
-    for name in ["get_invoices", "search_customers", "resolve_product_ref", "test_connection"]:
+    for name in [
+        "get_invoices",
+        "search_customers",
+        "resolve_product_ref",
+        "test_connection",
+        "get_thirdparties_by_category",
+        "get_categories",
+    ]:
         assert not srv.is_write_tool(name), name
 
 

@@ -897,19 +897,58 @@ class DolibarrClient:
         return results
 
     async def get_categories(self, type: str = "thirdparty", limit: int = 100) -> List[Dict[str, Any]]:
-        """List categories/tags, optionally restricted to one object ``type`` (e.g. 'thirdparty')."""
+        """List categories/tags, optionally restricted to one object ``type``.
+
+        The default ``type='thirdparty'`` is an alias: Dolibarr does not accept the
+        literal 'thirdparty' as a category type (unknown names map to -1 and return
+        an empty list), so it queries both the ``customer`` and ``supplier`` families
+        and merges the rows, capped at ``limit`` when positive (``limit <= 0`` returns
+        all merged rows, matching explicit types). Explicit types are sent as-is.
+        """
+        if type == "thirdparty":
+            rows: List[Dict[str, Any]] = []
+            for family in ("customer", "supplier"):
+                rows.extend(await self._get_list("categories", {"limit": limit, "type": family}))
+            return rows[:limit] if limit > 0 else rows
         params: Dict[str, Any] = {"limit": limit, "type": type}
         return await self._get_list("categories", params)
+
+    async def _resolve_category_type(self, category_id: int) -> str:
+        """Resolve a category's object type to 'customer' or 'supplier'.
+
+        GETs ``categories/{category_id}`` and maps its ``type`` field (numeric or string):
+        1/'1'/'supplier' -> 'supplier', 2/'2'/'customer' -> 'customer'.
+        Raises ValueError for any other category type.
+        """
+        category = await self.request("GET", f"categories/{int(category_id)}")
+        raw_type = category.get("type") if isinstance(category, dict) else None
+        if raw_type in (1, "1", "supplier"):
+            return "supplier"
+        if raw_type in (2, "2", "customer"):
+            return "customer"
+        raise ValueError(f"Category {category_id} has unsupported type {raw_type!r} (expected customer or supplier)")
+
+    async def get_thirdparties_by_category(self, category_id: int) -> List[Dict[str, Any]]:
+        """List all third parties linked to a category/tag.
+
+        Resolves the category's object type (customer or supplier) then GETs
+        ``categories/{category_id}/objects?type={resolved_type}``.
+        """
+        resolved_type = await self._resolve_category_type(category_id)
+        result = await self.request("GET", f"categories/{int(category_id)}/objects", params={"type": resolved_type})
+        return result if isinstance(result, list) else []
 
     async def set_thirdparty_category(self, customer_id: int, category_id: int, action: str = "add") -> Dict[str, Any]:
         """Link (``action='add'``) or unlink (``action='remove'``) a category tag on a third party.
 
-        Uses ``POST|DELETE /categories/{category_id}/objects/thirdparty/{customer_id}``.
+        Resolves the category's object type (customer or supplier) then uses
+        ``POST|DELETE /categories/{category_id}/objects/{customer|supplier}/{thirdparty_id}``.
         """
         if action not in ("add", "remove"):
             raise ValueError(f"Invalid action: {action!r} (expected add or remove)")
+        resolved_type = await self._resolve_category_type(category_id)
         method = "POST" if action == "add" else "DELETE"
-        return await self.request(method, f"categories/{int(category_id)}/objects/thirdparty/{int(customer_id)}")
+        return await self.request(method, f"categories/{int(category_id)}/objects/{resolved_type}/{int(customer_id)}")
 
     # ============================================================================
     # PRODUCT MANAGEMENT

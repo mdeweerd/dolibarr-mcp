@@ -111,7 +111,7 @@ _SERVER_DOCS = {
         "thirdparties": (
             "get_customers (client/idprof2_empty/sort/fields filters), get_customer_by_id, create_customer, "
             "update_customer, batch_update_customers, delete_customer, search_customers, search_thirdparties "
-            "(query/siren/siret), get_categories, set_thirdparty_category"
+            "(query/siren/siret), get_categories, get_thirdparties_by_category, set_thirdparty_category"
         ),
         "products": "get_products, get_product_by_id, create_product, update_product, delete_product, search_products_by_ref, search_products_by_label, resolve_product_ref",
         "invoices": "get_invoices, get_invoice_by_id, create_invoice, create_invoice_draft, update_invoice, delete_invoice, add_invoice_line, update_invoice_line, delete_invoice_line, search_invoice_lines, get_invoice_payments, pay_invoice",
@@ -121,7 +121,7 @@ _SERVER_DOCS = {
         "users": "get_users, get_user_by_id, create_user, update_user, delete_user",
         "documents": "get_documents (filename_contains filter), download_document, upload_document, delete_document",
         "tickets": "get_tickets, get_ticket_by_ref, search_tickets, create_ticket, add_ticket_message, update_ticket",
-        "categories": "get_categories, set_thirdparty_category",
+        "categories": "get_categories, get_thirdparties_by_category, set_thirdparty_category",
         "supplier_invoices": "get_supplier_invoices, create_supplier_invoice, supplier invoice lines/validate/pay, supplier invoice templates",
         "supplier_proposals": (
             "get_supplier_proposals, get_supplier_proposal_by_id, create_supplier_proposal, "
@@ -1662,7 +1662,9 @@ def _all_tools():
             description=(
                 "List category tags (Dolibarr 'categories'), e.g. to find the id of a status tag such as "
                 "'closed in Sirene' before applying it with set_thirdparty_category. Parameters: type selects the "
-                "object family (default 'thirdparty'); query optionally filters labels locally "
+                "object family; the default 'thirdparty' queries both the 'customer' and 'supplier' tag families "
+                "(Dolibarr rejects the literal 'thirdparty'), while an explicit 'customer' or 'supplier' queries a "
+                "single family; query optionally filters labels locally "
                 '(case-insensitive substring). Example: {"type": "thirdparty", "query": "Sirene"}.'
             ),
             inputSchema={
@@ -1670,7 +1672,10 @@ def _all_tools():
                 "properties": {
                     "type": {
                         "type": "string",
-                        "description": "Object family the tags apply to (default: thirdparty)",
+                        "description": (
+                            "Object family the tags apply to (default: thirdparty, which queries both the "
+                            "'customer' and 'supplier' families; use 'customer' or 'supplier' for a single family)"
+                        ),
                         "default": "thirdparty",
                     },
                     "query": {
@@ -1687,19 +1692,40 @@ def _all_tools():
             },
         ),
         Tool(
+            name="get_thirdparties_by_category",
+            description=(
+                "List any third party linked to a category/tag, including customers, prospects, suppliers, "
+                "and other third parties. Resolves the category's object type automatically. "
+                'Example: {"category_id": 7}.'
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Category (tag) ID — see get_categories",
+                    },
+                },
+                "required": ["category_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
             name="set_thirdparty_category",
             description=(
-                "Apply or remove a category tag on a customer/third party — stores status information (e.g. "
-                "'closed in Sirene') on the record itself instead of in local files. Example: "
+                "Apply or remove a category tag on any third party (customer, prospect, supplier, or other) — "
+                "stores status information (e.g. 'closed in Sirene') on the record itself instead of in local "
+                "files. Example: "
                 '{"customer_id": 42, "category_id": 7, "action": "add"}. action=\'add\' links the tag, '
-                "'remove' unlinks it (default: add). Use get_categories to resolve a tag label to its category_id."
+                "'remove' unlinks it (default: add). Use get_categories to resolve a tag label to its category_id. "
+                "Use get_thirdparties_by_category to list all third parties carrying a tag."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "customer_id": {
                         "type": "integer",
-                        "description": "Customer/third party ID to tag",
+                        "description": "Third party ID to tag (legacy argument name; accepts any third-party ID)",
                     },
                     "category_id": {
                         "type": "integer",
@@ -5090,6 +5116,9 @@ async def handle_call_tool(name: str, arguments: dict):
                     needle = str(label_query).lower()
                     categories = [c for c in categories if needle in str(c.get("label", "")).lower()]
                 result = categories
+
+            elif name == "get_thirdparties_by_category":
+                result = await client.get_thirdparties_by_category(arguments["category_id"])
 
             elif name == "set_thirdparty_category":
                 action = arguments.get("action", "add")
