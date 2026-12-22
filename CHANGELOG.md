@@ -141,6 +141,20 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   information (e.g. "closed in Sirene") now lives on the record itself instead of in local files.
   `set_thirdparty_category` is a write tool, hidden in `MCP_READ_ONLY`.
 
+- Third-party category tools (FR-9.11): new `get_thirdparties_by_category(category_id)` lists any third
+  party linked to a category/tag (customers, prospects, suppliers, others). It resolves the category's
+  object type from `GET /categories/{id}` (`1`/`'1'`/`'supplier'` → `supplier`, `2`/`'2'`/`'customer'` →
+  `customer`) then GETs `/categories/{id}/objects?type={resolved}`; unsupported types raise `ValueError`
+  before the objects call. `set_thirdparty_category` now uses the same resolution and calls
+  `POST|DELETE /categories/{id}/objects/{customer|supplier}/{thirdparty_id}` instead of the invalid
+  literal `thirdparty` object type that stock Dolibarr 21/24/develop reject. The `customer_id` argument
+  name is preserved for compatibility but accepts any third-party ID; `action` is validated before any
+  HTTP request. `get_thirdparties_by_category` is a read tool; `set_thirdparty_category` remains a write
+  tool hidden in `MCP_READ_ONLY`. `get_categories(type='thirdparty')` (the default) now fans out to both
+  valid third-party category families — `GET /categories?type=customer` and `?type=supplier`, rows merged
+  and capped at `limit` — because stock Dolibarr maps the unknown literal `thirdparty` type to -1 and
+  returns an empty list; explicit `customer`/`supplier`/other types keep the single-request behavior.
+
 - Server-served knowledge (FR-9.8): `get_docs` returns the Dolibarr version, the table of wrapped
   endpoints, pagination limits and known quirks (update_customer returns the full third party;
   SIREN/SIRET go as idprof1/idprof2); `feedback(message, tool?)` journals one JSON line per client

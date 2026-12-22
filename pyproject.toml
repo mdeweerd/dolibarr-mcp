@@ -118,3 +118,6 @@ disable = [
     "implicit-str-concat",
     "no-member",
 ]
+
+[tool.bandit]
+exclude_dirs = [".venv"]

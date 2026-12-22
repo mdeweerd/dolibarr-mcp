@@ -72,6 +72,9 @@ Client-feedback driven: turn recurrent raw-API operations into typed tools.
   `set_thirdparty_category` (FR-9.4).
 - Self-contained descriptions (FR-9.6), strict backward compatibility (FR-9.7), `get_docs` + `feedback`
   (FR-9.8), raw-API call logging + `confirmation_reason` (FR-9.9/9.10).
+- FR-9.11: `get_thirdparties_by_category` lists any third party linked to a category/tag;
+  `set_thirdparty_category` resolves the category's object type (`customer`/`supplier`) instead of the
+  invalid literal `thirdparty` object type rejected by stock Dolibarr 21/24/develop.
 
 ## Phase 9 — OAuth hardening for the upstream PR review (done)
 

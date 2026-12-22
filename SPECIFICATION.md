@@ -232,6 +232,18 @@ as a documented fallback. Priorities 1/3/5 cover ~90% of the session's calls; 2/
 - FR-9.10: the raw API stays available as a documented fallback (uncovered modules, extrafields, one-off
   operations) with an optional `confirmation_reason` argument that is logged with the call; the goal is a
   zero usage rate in steady state, not its removal.
+- FR-9.11: category/tag tools work on any third-party object type. `get_thirdparties_by_category(category_id)`
+  lists every third party linked to a category (customers, prospects, suppliers, others): it GETs
+  `categories/{id}` to resolve the category's object type (`1`/`'1'`/`'supplier'` → `supplier`,
+  `2`/`'2'`/`'customer'` → `customer`, anything else → `ValueError` before the objects call) then GETs
+  `categories/{id}/objects?type={resolved}`. `set_thirdparty_category` uses the same resolution and calls
+  `POST|DELETE /categories/{id}/objects/{customer|supplier}/{thirdparty_id}` instead of the invalid literal
+  `thirdparty` object type (stock Dolibarr 21/24/develop reject it). The `customer_id` argument name is
+  preserved for backward compatibility but accepts any third-party ID; `action` is validated before any
+  HTTP request. `get_categories(type='thirdparty')` (the default) is an alias: Dolibarr maps unknown type
+  names to -1 and returns an empty list, so the client queries both the `customer` and `supplier` families
+  (`GET categories?type=customer` + `?type=supplier`) and merges the rows capped at `limit`; explicit
+  `type='customer'`/`'supplier'` (or any other explicit type) keeps the single-request behavior.
 
 ### FR-10 — Server-side validation for `upload_document`
 
