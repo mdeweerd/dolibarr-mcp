@@ -5,6 +5,24 @@ recorded in git history and CHANGELOG.md).
 
 ## In progress
 
+- [ ] NEXT task (after FR-15 is committed): translate the remaining French content introduced by
+  commit `434d9d7` (FR-10/FR-11 get_docs topics) to English — French keys AND values in
+  `_SERVER_DOCS` / `_DOCS_TOPICS` (e.g. `ref_subdir_exclusif`, `erreurs`, `nommmage` [sic],
+  `tables`, `semantique_revision`, documents/recurring_templates topic content; the `conventions`
+  topic is already translated on the FR-15 branch). New branch stacked on `feat/category-filters`,
+  maintaining the branch stack. Update tests asserting old French strings; update the FR-11
+  "French content" wording in SPECIFICATION.md/PLAN.md.
+
+- [x] FR-15 — native category filters + bounded pagination on branch `feat/category-filters`
+  (stacked on `feat/api-throttling` @ `ee25213`): `get_members`, `get_suppliers`, `category_id`/
+  `mode` on `get_customers`, `page`/`category_id` on `get_products`, `page`/`category_id`/
+  `thirdparty_ids` on `get_contacts`, `category_id` on `get_projects`; refactor
+  `get_thirdparties_by_category` to `/thirdparties` (one page, breaking); validation
+  `1<=limit<=200`, `page>=1` (breaking: `limit=0`); existence-only `category_has_objects`; new
+  `get_docs` topic `category_filters`; contacts `parent_category_id` and ticket `category_id`
+  deliberately omitted (documented). Version `20261223.3`. Do NOT push or open a PR. Spec: FR-15
+  in `SPECIFICATION.md`.
+
 - [x] FR-14 — API request throttling with a fair wait-queue on branch `feat/api-throttling`:
   `mcp_api_max_concurrent` (env `MCP_API_MAX_CONCURRENT`, default `50`, `0` disables); module-level
   queue at the `DolibarrClient._make_request` choke point; CFS-style per-user `vruntime` (OAuth `sub`

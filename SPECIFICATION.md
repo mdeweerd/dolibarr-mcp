@@ -337,6 +337,58 @@ never exceed a configurable share of them, and must share that share fairly betw
   resolution) are authentication infrastructure, cached and low-volume, and do not pass through the
   queue.
 
+### FR-15 — Native category filters and bounded pagination on category-to-object read paths
+
+Additive only: no existing argument is removed or renamed. The MCP argument `category_id` maps to the
+upstream `category` request parameter on list endpoints that natively support it, and the same argument
+is applied to search variants that use the same endpoint.
+
+- FR-15.1: native category filters — new `get_members(limit=100, page=1, category_id=None)` (`GET
+  /members`); `get_customers` gains `category_id` and optional `mode` (`GET /thirdparties`); new
+  `get_suppliers(limit=100, page=1, category_id=None)` (`GET /thirdparties` with `mode=4` fixed);
+  `get_products` gains `page` and `category_id` (`GET /products`); `get_contacts` gains `page`,
+  `category_id` and `thirdparty_ids` (`GET /contacts`); `get_projects` gains `category_id` (`GET
+  /projects`). `get_tickets` gets NO native `category_id` (the endpoint has no category argument).
+- FR-15.2: `mode` semantics on thirdparty lists — `mode=1` current customers, `mode=4` current
+  suppliers, `mode=0` pure category membership matching either thirdparty category table.
+  `get_customers` defaults `mode` to `0` so existing calls keep their meaning; `get_suppliers` fixes
+  `mode=4`. Tool descriptions document the difference between category membership and current
+  customer/supplier status.
+- FR-15.3: `get_thirdparties_by_category` is refactored to `GET /thirdparties` with `category`,
+  `mode`, `limit` and `page` — it keeps its name and `category_id` argument but returns ONE page
+  instead of all rows, and the per-ID fetch loop over `categories/{id}/objects` is removed. The
+  "list all third parties" wording is removed from the category tool descriptions. BREAKING: callers
+  that relied on receiving every row must now page.
+- FR-15.4: validation `1 <= limit <= 200` and `page >= 1` on every new or changed category-aware list
+  path; one-based MCP pages are translated with `_apply_page()`; `_get_list()` is used where an empty
+  404 response must become `[]`. BREAKING: `limit=0` is now rejected on these paths.
+- FR-15.5: existence checks prefer the related list tool with `category_id`, `limit=1`, `page=1`. No
+  generic full-object retrieval tool is added. The only generic wrapper around
+  `GET /categories/{id}/objects` is the existence-only `category_has_objects(category_id, type)`,
+  which uses `onlyids=1` and returns a boolean; its description warns that Dolibarr still transfers
+  every matching ID (the upstream method exposes no limit or offset).
+- FR-15.6: contacts `parent_category_id` is NOT implemented — contact categories use
+  `categorie_contact` and do not inherit parent thirdparty categories, so a correct filter needs a
+  two-step resolve-then-query that cannot preserve global limit/page semantics with explicit caps
+  without silent truncation. The two-step recipe and its limits are documented in `get_docs` instead.
+- FR-15.7: ticket `category_id` is NOT implemented — the ticket list has no category join and the
+  filter parser forbids parentheses/subqueries in criterion values; a two-step ID-list filter would
+  leave the first ID read unbounded and hit URL length limits. `get_docs` documents the limitation
+  and the need for custom SQL or a custom endpoint.
+- FR-15.8: new `get_docs` topic `category_filters` — routing table, existence-check guidance,
+  pagination rules, contact and ticket limitations; states that further typed filters may use
+  `sqlfilters` only on endpoints that support them, that raw SQL stays out of the public tool API,
+  and that new conditions combine with existing status/search conditions.
+- FR-15.9: one shared escaping helper is used for every new `sqlfilters` value (the existing client
+  `_escape_like_value` and server `_escape_sqlfilter` are LIKE wildcard substitution, not literal
+  escaping — `%` and `_` remain wildcards; descriptions must not claim literal preservation).
+  Numeric IDs are cast to `int`. Tests cover straight and typographic apostrophes, parentheses, `%`,
+  `_` and numeric IDs.
+- FR-15.10: tool schemas, handlers, client methods, `docs/api-reference.md`, `README.md` and
+  `CHANGELOG.md` are updated; each changed tool description states required arguments, defaults, a
+  minimal example and category-related trigger words, and carries the response hint to page until a
+  short page or `[]`. Long guidance lives in `get_docs`.
+
 ## Data model
 
 The server is stateless; it holds only:

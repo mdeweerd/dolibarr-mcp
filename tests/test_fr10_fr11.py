@@ -147,7 +147,7 @@ async def test_get_docs_default_returns_overview_with_topic_list():
         result = await handle_call_tool("get_docs", {})
     payload = json.loads(result[0].text)
     assert payload["topic"] == "overview"
-    assert payload["available_topics"] == ["overview", "documents", "recurring_templates", "conventions"]
+    assert payload["available_topics"] == ["overview", "documents", "recurring_templates", "conventions", "category_filters"]
     assert "topic_content" not in payload
     assert payload["dolibarr_version"] == "24.0.0"
 
@@ -187,7 +187,8 @@ async def test_get_docs_conventions_topic():
         result = await handle_call_tool("get_docs", {"topic": "conventions"})
     payload = json.loads(result[0].text)
     assert payload["topic"] == "conventions"
-    assert "4111" in payload["topic_content"]["cotisation"]
+    assert "4111" in payload["topic_content"]["social_contribution"]
+    assert payload["topic_content"]["supplier_invoice_link"] == "fourn/facture/card.php?facid={id}"
 
 
 @pytest.mark.asyncio

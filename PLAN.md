@@ -139,3 +139,31 @@ share and share it fairly.
 - Done FR-14: `src/dolibarr_mcp/throttle.py` (module-level singleton, per-waiter `asyncio.Event`,
   injectable clock), config field + validator, client hook with slot held only per HTTP attempt,
   `current_tool_name` set in `handle_call_tool`, 12 tests, docs + CHANGELOG, version `20261223.2`.
+
+## Phase 14 — Native category filters and bounded pagination (FR-15, done)
+
+Stacked on `feat/api-throttling` (branch `feat/category-filters`). Additive only.
+
+- Native `category_id` (upstream `category`) on members (new `get_members`), thirdparties
+  (`get_customers` + `mode`, new `get_suppliers` with `mode=4`), products, contacts (+ `page`,
+  `thirdparty_ids`), projects; same argument on search variants using those endpoints (FR-15.1/15.2).
+- `get_thirdparties_by_category` refactored to `/thirdparties` with `category`/`mode`/`limit`/`page`,
+  one page, no per-ID fetch loop (FR-15.3, breaking).
+- Validation `1 <= limit <= 200`, `page >= 1` on new/changed category-aware list paths;
+  `_apply_page()` translation; `_get_list()` for empty 404 (FR-15.4, breaking: `limit=0` rejected).
+- Existence-only `category_has_objects(category_id, type)` (`onlyids=1`, boolean, transfer warning);
+  existence checks prefer list tools with `limit=1` (FR-15.5).
+- Contacts `parent_category_id` and ticket `category_id` deliberately NOT implemented; recipes and
+  limits documented in the new `get_docs` topic `category_filters` (FR-15.6/15.7/15.8).
+- One shared escaping helper for new `sqlfilters` values, honest LIKE-substitution wording, `int`
+  casts for numeric IDs (FR-15.9); schemas, descriptions (required args, defaults, example, trigger
+  words, page-until-short-page hint), `docs/api-reference.md`, `README.md`, `CHANGELOG.md`
+  (FR-15.10). Version `20261223.3`.
+- Done FR-15: shared `escape_sqlfilter_value()` + `_validate_list_window()` in the client; new
+  `get_members`/`get_suppliers`/`category_has_objects` (type allowlist per upstream
+  `MAP_OBJ_CLASS`, no `thirdparty`); `category_id`/`mode` on `get_customers` (mode always sent,
+  upstream `empty(0)` = absent), `page`/`category_id` on `get_products`, `page`/`category_id`/
+  `thirdparty_ids` on `get_contacts`, `category_id` on `get_projects` + search variants;
+  `get_thirdparties_by_category` refactored to one native page; `category_filters` get_docs topic
+  in English in all 4 places; `conventions` topic translated (keys `social_contribution`/
+  `supplier_invoice_link`); ~90 unit tests + 4 integration tests; codespell ignore `+categorie`.

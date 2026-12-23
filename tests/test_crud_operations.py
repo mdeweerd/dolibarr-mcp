@@ -430,65 +430,46 @@ class TestCRUDOperations:
                 await client._resolve_category_type(7)
 
     @pytest.mark.asyncio
-    async def test_get_thirdparties_by_category_customer(self, client):
+    async def test_get_thirdparties_by_category_uses_native_category_filter(self, client):
+        """FR-15.3: ONE page via GET /thirdparties with category/mode/limit/page — no objects read, no per-ID fetch."""
         with patch.object(client, "request") as mock_request:
-            mock_request.side_effect = [
-                {"id": 7, "type": 2},  # resolve type -> customer
-                [42],  # objects list (onlyids=1 -> bare ids)
-                {"id": 42, "name": "ACME"},  # third party fetch
-            ]
+            mock_request.return_value = [{"id": 42, "name": "ACME"}]
             result = await client.get_thirdparties_by_category(7)
-        calls = mock_request.call_args_list
-        assert calls[0].args == ("GET", "categories/7")
-        assert calls[1].args == ("GET", "categories/7/objects")
-        assert calls[1].kwargs["params"] == {"type": "customer", "onlyids": 1}
-        assert calls[2].args == ("GET", "thirdparties/42")
+        mock_request.assert_called_once()
+        call = mock_request.call_args
+        assert call.args == ("GET", "thirdparties")
+        assert call.kwargs["params"] == {"limit": 100, "category": 7, "mode": 0}
         assert result == [{"id": 42, "name": "ACME"}]
 
     @pytest.mark.asyncio
-    async def test_get_thirdparties_by_category_supplier(self, client):
+    async def test_get_thirdparties_by_category_mode_and_page(self, client):
         with patch.object(client, "request") as mock_request:
-            mock_request.side_effect = [
-                {"id": 7, "type": 1},  # resolve type -> supplier
-                [99],
-                {"id": 99, "name": "Supplier Corp"},
-            ]
-            result = await client.get_thirdparties_by_category(7)
-        calls = mock_request.call_args_list
-        assert calls[1].kwargs["params"] == {"type": "supplier", "onlyids": 1}
+            mock_request.return_value = [{"id": 99, "name": "Supplier Corp"}]
+            result = await client.get_thirdparties_by_category(7, limit=50, page=2, mode=4)
+        params = mock_request.call_args.kwargs["params"]
+        assert params == {"limit": 50, "category": 7, "mode": 4, "page": 1}
         assert result == [{"id": 99, "name": "Supplier Corp"}]
 
     @pytest.mark.asyncio
-    async def test_get_thirdparties_by_category_skips_stale_link(self, client):
+    async def test_get_thirdparties_by_category_empty_404_returns_empty(self, client):
         with patch.object(client, "request") as mock_request:
-            mock_request.side_effect = [
-                {"id": 7, "type": 2},
-                [42, 43],
-                {"id": 42, "name": "ACME"},
-                DolibarrAPIError("not found", 404),
-            ]
-            result = await client.get_thirdparties_by_category(7)
-        assert result == [{"id": 42, "name": "ACME"}]
-
-    @pytest.mark.asyncio
-    async def test_get_thirdparties_by_category_non_list_returns_empty(self, client):
-        with patch.object(client, "request") as mock_request:
-            mock_request.side_effect = [
-                {"id": 7, "type": 2},
-                {"error": "not a list"},
-            ]
+            mock_request.side_effect = DolibarrAPIError("No third parties found", 404)
             result = await client.get_thirdparties_by_category(7)
         assert result == []
 
     @pytest.mark.asyncio
-    async def test_get_thirdparties_by_category_invalid_type_prevents_objects_call(self, client):
+    async def test_get_thirdparties_by_category_non_list_returns_empty(self, client):
         with patch.object(client, "request") as mock_request:
-            mock_request.return_value = {"id": 7, "type": 99}
-            with pytest.raises(ValueError, match="unsupported type"):
-                await client.get_thirdparties_by_category(7)
-        # Only the category GET was called, never the objects endpoint
-        assert mock_request.call_count == 1
-        assert mock_request.call_args.args == ("GET", "categories/7")
+            mock_request.return_value = {"error": "not a list"}
+            result = await client.get_thirdparties_by_category(7)
+        assert result == []
+
+    @pytest.mark.asyncio
+    async def test_get_thirdparties_by_category_rejects_limit_zero_without_http(self, client):
+        with patch.object(client, "request") as mock_request:
+            with pytest.raises(ValueError, match="limit"):
+                await client.get_thirdparties_by_category(7, limit=0)
+        mock_request.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_set_thirdparty_category_invalid_type_prevents_write(self, client):
