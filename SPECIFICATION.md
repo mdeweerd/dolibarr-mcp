@@ -269,6 +269,25 @@ agent gets them from the served schema and the dispatcher.
 - FR-11.6: strict backward compatibility — `topic` is optional, default `overview` returns the same
   payload as before plus the topic list.
 
+### FR-12 — Unpaid-invoice overview, trigger vocabulary and field normalization
+
+- FR-12.1: `list_unpaid_invoices` — one tool covering customer AND supplier invoices, with typed filters
+  (no raw `sqlfilters` exposed): `direction` (`customer`|`supplier`|`both`, default `both`), `socid`,
+  `date_from`/`date_to` (invoice date range, YYYY-MM-DD), `paid` (bool), `limit`/`page`. Output is a
+  minimal per-invoice mapping: `id`, `ref`, `ref_supplier` (supplier only), `direction`, `socid`,
+  `date`, `due_date`, `total_ttc`, `remain_to_pay`, `status`, `paid`. Trigger vocabulary in the
+  description: "unpaid", "outstanding", "due date", "accounts receivable", "accounts payable".
+- FR-12.2: English trigger vocabulary added to the descriptions of the back-office tools so the client
+  selects the typed tool instead of falling back to `dolibarr_raw_api`: `get_supplier_invoices`
+  ("unpaid supplier invoices", "accounts payable"), `get_invoice_payments` ("payments on an invoice",
+  "payment history"), social contributions ("URSSAF", "CFE", "social charges", "levy"),
+  `get_bank_lines` ("bank statement lines", "reconciliation"), `get_bank_line_links`
+  ("match a bank line to its invoice or charge", "reconciliation"), `download_document`
+  ("download an attachment", "supporting document").
+- FR-12.3: field normalization — every compact summary maps `fk_soc` → `socid` with the fallback
+  `get("socid", get("fk_soc"))` (the field name varies across Dolibarr responses); applied uniformly
+  in `_summarize_invoice`, `_summarize_supplier_invoice` and all other summarize helpers.
+
 ## Data model
 
 The server is stateless; it holds only:

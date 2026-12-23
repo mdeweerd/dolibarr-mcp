@@ -2279,6 +2279,60 @@ def _all_tools():
             },
         ),
         Tool(
+            name="list_unpaid_invoices",
+            description=(
+                "List unpaid / outstanding invoices — customer (accounts receivable) and supplier "
+                "(accounts payable) — with typed filters, never raw sqlfilters. Use for 'unpaid invoices', "
+                "'outstanding', 'due date', 'overdue', 'impayés', 'échéance', 'AR/AP aging'. "
+                "Filters: direction (customer|supplier|both, default both), socid (third party id), "
+                "date_from/date_to (invoice date range YYYY-MM-DD), paid (bool: false = unpaid only). "
+                "Returns minimal fields per invoice: id, ref, ref_supplier (supplier only), direction, "
+                "socid, date, due_date, total_ttc, remain_to_pay, status, paid. "
+                'Example: {"direction": "both", "paid": false, "date_to": "2026-12-31"}.'
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string",
+                        "enum": ["customer", "supplier", "both"],
+                        "description": "Which invoices to list (default: both).",
+                        "default": "both",
+                    },
+                    "socid": {
+                        "type": "integer",
+                        "description": "Only invoices of this third party (Dolibarr socid).",
+                    },
+                    "date_from": {
+                        "type": "string",
+                        "description": "Invoice date >= this date (YYYY-MM-DD).",
+                    },
+                    "date_to": {
+                        "type": "string",
+                        "description": "Invoice date <= this date (YYYY-MM-DD).",
+                    },
+                    "paid": {
+                        "type": "boolean",
+                        "description": "false = unpaid only, true = paid only, omitted = all.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max invoices per direction (default: 100, max: 200).",
+                        "default": 100,
+                        "minimum": 1,
+                        "maximum": 200,
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Zero-based page number (default: 0).",
+                        "default": 0,
+                        "minimum": 0,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
             name="create_supplier_invoice",
             description=(
                 "Create a new supplier invoice draft for a supplier (socid), optionally with lines, then "
@@ -5163,6 +5217,25 @@ async def handle_call_tool(name: str, arguments: dict):
                     sortorder=sort_order.upper(),
                 )
                 result = [_summarize_supplier_invoice(inv) for inv in invoices]
+
+            elif name == "list_unpaid_invoices":
+                # FR-12.1: unified customer+supplier listing, typed filters only.
+                raw = await client.list_unpaid_invoices(
+                    direction=arguments.get("direction", "both"),
+                    socid=arguments.get("socid"),
+                    date_from=arguments.get("date_from"),
+                    date_to=arguments.get("date_to"),
+                    paid=arguments.get("paid"),
+                    limit=max(1, min(int(arguments.get("limit", 100)), 200)),
+                    page=max(0, int(arguments.get("page", 0))),
+                )
+                result = {}
+                if "customer" in raw:
+                    result["customer"] = [{**_summarize_invoice(inv), "direction": "customer"} for inv in raw["customer"]]
+                if "supplier" in raw:
+                    result["supplier"] = [
+                        {**_summarize_supplier_invoice(inv), "direction": "supplier"} for inv in raw["supplier"]
+                    ]
 
             elif name == "create_supplier_invoice":
                 result = await client.create_supplier_invoice(**arguments)
