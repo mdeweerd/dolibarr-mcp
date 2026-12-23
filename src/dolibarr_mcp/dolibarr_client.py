@@ -944,11 +944,32 @@ class DolibarrClient:
         """List all third parties linked to a category/tag.
 
         Resolves the category's object type (customer or supplier) then GETs
-        ``categories/{category_id}/objects?type={resolved_type}``.
+        ``categories/{category_id}/objects?type={resolved_type}&onlyids=1``.
+        ``onlyids=1`` (bare ids) is used because ``onlyids=0`` is deprecated
+        upstream (it hydrates full objects server-side, with out-of-memory risk);
+        each third party is then fetched via ``GET /thirdparties/{id}``.
         """
         resolved_type = await self._resolve_category_type(category_id)
-        result = await self.request("GET", f"categories/{int(category_id)}/objects", params={"type": resolved_type})
-        return result if isinstance(result, list) else []
+        result = await self.request(
+            "GET",
+            f"categories/{int(category_id)}/objects",
+            params={"type": resolved_type, "onlyids": 1},
+        )
+        if not isinstance(result, list):
+            return []
+
+        async def _fetch(item: Any) -> Optional[Dict[str, Any]]:
+            if isinstance(item, dict):
+                return item  # tolerate servers ignoring onlyids
+            try:
+                fetched = await self.request("GET", f"thirdparties/{int(item)}")
+            except DolibarrAPIError:
+                # Stale link (e.g. third party moved from supplier to customer): skip, like Dolibarr does.
+                return None
+            return fetched if isinstance(fetched, dict) else None
+
+        thirdparties = await asyncio.gather(*[_fetch(item) for item in result])
+        return [tp for tp in thirdparties if tp is not None]
 
     async def set_thirdparty_category(self, customer_id: int, category_id: int, action: str = "add") -> Dict[str, Any]:
         """Link (``action='add'``) or unlink (``action='remove'``) a category tag on a third party.
