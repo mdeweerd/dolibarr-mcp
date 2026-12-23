@@ -118,7 +118,7 @@ _SERVER_DOCS = {
         "orders": "get_orders (ref filter), get_order_by_id, create_order, update_order, delete_order",
         "projects": "get_projects (ref filter), get_project_by_id, create_project, update_project, delete_project, search_projects, create_task, task timespent tools",
         "contacts": "get_contacts, get_contact_by_id, create_contact, update_contact, delete_contact",
-        "users": "get_users, get_user_by_id, create_user, update_user, delete_user",
+        "users": "get_users, get_user_by_id, get_user_rights, create_user, update_user, delete_user",
         "documents": "get_documents (filename_contains filter), download_document, upload_document, delete_document",
         "tickets": "get_tickets, get_ticket_by_ref, search_tickets, create_ticket, add_ticket_message, update_ticket",
         "categories": "get_categories, get_thirdparties_by_category, set_thirdparty_category",
@@ -1324,6 +1324,26 @@ def _all_tools():
                     }
                 },
                 "required": ["user_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_user_rights",
+            description=(
+                "Diagnose Dolibarr 403 rights errors by inspecting user permissions. "
+                "Omit user_id to check the authenticated API user via users/info; "
+                "provide a numeric user_id to check a specific user via users/{id}. "
+                "Permissions are included with includepermissions=1. "
+                "A 403 means the API user lacks the required Dolibarr read right."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "user_id": {
+                        "type": "integer",
+                        "description": "Optional numeric Dolibarr user ID. Omit to check the authenticated API user.",
+                    }
+                },
                 "additionalProperties": False,
             },
         ),
@@ -5057,6 +5077,9 @@ async def handle_call_tool(name: str, arguments: dict):
 
             elif name == "get_user_by_id":
                 result = await client.get_user_by_id(arguments["user_id"])
+
+            elif name == "get_user_rights":
+                result = await client.get_user_rights(arguments.get("user_id"))
 
             elif name == "create_user":
                 result = await client.create_user(**arguments)

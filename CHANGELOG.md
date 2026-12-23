@@ -14,6 +14,10 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ### Added
 
+- `get_user_rights`: read-only diagnostic tool for Dolibarr 403 rights errors. Omits `user_id` to query
+  `users/info` (the authenticated API user) or provides a numeric `user_id` to query `users/{id}`; both
+  send `includepermissions=1` and return the Dolibarr response unchanged.
+
 - Commercial proposals (quotes): `get_proposals` (compact list filtered by customer and status, sorted
   and paginated), `get_proposal_by_id`, `create_proposal` (header and optional lines), `update_proposal`,
   `delete_proposal`, `add_proposal_line`, `update_proposal_line`, `delete_proposal_line` and

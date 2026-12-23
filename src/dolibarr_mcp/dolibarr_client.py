@@ -634,6 +634,18 @@ class DolibarrClient:
         """Get specific user by ID."""
         return await self.request("GET", f"users/{user_id}")
 
+    async def get_user_rights(self, user_id: Optional[int] = None) -> Dict[str, Any]:
+        """Get user rights/permissions for diagnosing 403 errors.
+
+        When ``user_id`` is None, queries ``users/info`` (the authenticated API user).
+        Otherwise, queries ``users/{user_id}``. Both include permissions via
+        ``includepermissions=1``.
+        """
+        params = {"includepermissions": 1}
+        if user_id is None:
+            return await self.request("GET", "users/info", params=params)
+        return await self.request("GET", f"users/{user_id}", params=params)
+
     async def create_user(
         self,
         data: Optional[Dict[str, Any]] = None,
