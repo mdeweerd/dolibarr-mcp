@@ -5,13 +5,14 @@ recorded in git history and CHANGELOG.md).
 
 ## In progress
 
-- [ ] NEXT task (after FR-15 is committed): translate the remaining French content introduced by
-  commit `434d9d7` (FR-10/FR-11 get_docs topics) to English — French keys AND values in
-  `_SERVER_DOCS` / `_DOCS_TOPICS` (e.g. `ref_subdir_exclusif`, `erreurs`, `nommmage` [sic],
-  `tables`, `semantique_revision`, documents/recurring_templates topic content; the `conventions`
-  topic is already translated on the FR-15 branch). New branch stacked on `feat/category-filters`,
-  maintaining the branch stack. Update tests asserting old French strings; update the FR-11
-  "French content" wording in SPECIFICATION.md/PLAN.md.
+- [x] IN PROGRESS — docs English translation on branch `feat/docs-english` (stacked on
+  `feat/category-filters` @ `37836df`): translate the remaining French content introduced by commit
+  `434d9d7` (FR-10/FR-11 get_docs topics) to English — French keys AND values in `_SERVER_DOCS` /
+  `_DOCS_TOPICS` (`documents` topic: `ref_subdir_exclusif`, `mapping_modulepart`, `montants`,
+  `erreurs`, `nommmage` [sic]; `recurring_templates` topic: `tables`, `semantique_revision`,
+  `lien_ui`; overview notes). KEEP: the CNIL URL, the deliberate bilingual trigger words (FR-12.2),
+  typographic apostrophes in escaping tests, historical CHANGELOG quotes. Update tests asserting old
+  French strings (tests/test_fr10_fr11.py). SPEC/PLAN/TODO/CHANGELOG wording handled separately.
 
 - [x] FR-15 — native category filters + bounded pagination on branch `feat/category-filters`
   (stacked on `feat/api-throttling` @ `ee25213`): `get_members`, `get_suppliers`, `category_id`/

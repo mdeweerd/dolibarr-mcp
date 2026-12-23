@@ -8,6 +8,14 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ### Changed
 
+- (docs, FR-11 revision) `get_docs` topic content is now served in English (project convention): the
+  `documents` and `recurring_templates` topics translated — keys and values (e.g. `ref_subdir_exclusif` →
+  `ref_subdir_exclusive`, `montants` → `amounts`, `erreurs` → `errors`, `nommmage` → `naming`,
+  `semantique_revision` → `revision_semantics`, `lien_ui` → `ui_link`); the `conventions` topic was
+  translated with FR-15. The deliberate bilingual trigger words in tool descriptions (FR-12.2) are
+  unchanged. Topic payload keys change accordingly — consumers reading `topic_content` keys must use the
+  English names.
+
 - BREAKING (FR-15.3): `get_thirdparties_by_category` is refactored to `GET /thirdparties` with the native
   `category`/`mode`/`limit`/`page` parameters and returns ONE page instead of all rows — callers that
   relied on receiving every row must now page until a short page or `[]`. The per-ID fetch loop over
@@ -15,16 +23,19 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   name and `category_id` argument and gains optional `limit` (default 100), `page` (default 1) and `mode`
   (default 0 = pure category membership in either thirdparty category table, which keeps the old
   resolved-type meaning; 1 = current customers, 4 = current suppliers).
+
 - BREAKING (FR-15.4): `limit=0` is now rejected on every new or changed category-aware list path
   (`get_members`, `get_suppliers`, `get_customers`, `get_products`, `get_contacts`, `get_projects`,
   `get_thirdparties_by_category` and the search variants `search_customers`, `search_thirdparties`,
   `search_products_by_ref`, `search_products_by_label`, `search_projects`) — validation enforces
   `1 <= limit <= 200` and `page >= 1` with a clear `ValueError`. Upstream reads `limit=0` as "no LIMIT
   clause", so it was an unbounded read.
+
 - (FR-15.9) one shared escaping helper for `sqlfilters` values now lives in `dolibarr_client`
   (`escape_sqlfilter_value`) and the server imports it — single implementation, unchanged behavior:
   apostrophes (straight/typographic) and parentheses become the LIKE wildcard `_`; `%` and `_` remain
   wildcards (no literal preservation is claimed).
+
 - BREAKING: `dolibarr_raw_api` is no longer exposed by default. Clients that relied on the raw
   passthrough tool must now set `MCP_ENABLE_RAW_API=true` to list and call it (it is also hidden in
   `MCP_READ_ONLY` mode).

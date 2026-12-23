@@ -179,46 +179,46 @@ _SERVER_DOCS = {
     ],
 }
 
-# Topic documents served by get_docs(topic=...) (FR-11). New content is written in
-# English (project convention); pre-existing topics keep their original language.
+# Topic documents served by get_docs(topic=...) (FR-11). All topic content is
+# written in English (project convention).
 _DOCS_TOPICS: dict[str, Any] = {
     "documents": {
-        "ref_subdir_exclusif": (
-            "ref et subdir sont exclusifs : Dolibarr renvoie une erreur HTTP 500 silencieuse quand les "
-            "deux sont fournis (swagger createDocumentsModel : 'subdir Only if $ref is not provided'). "
-            "Le serveur MCP valide cela dans le dispatcher et refuse l'appel avec un message nommant le "
-            "champ a retirer."
+        "ref_subdir_exclusive": (
+            "ref and subdir are mutually exclusive: Dolibarr returns a silent HTTP 500 error when both "
+            "are provided (swagger createDocumentsModel: 'subdir Only if $ref is not provided'). "
+            "The MCP server validates this in the dispatcher and refuses the call with a message naming "
+            "the field to remove."
         ),
         "mapping_modulepart": {
-            "tax": "fiche cotisation/taxe sociale : subdir = rowid de la fiche, jamais ref",
-            "bank": "ligne bancaire : subdir = id de la ligne, jamais ref",
-            "supplier_invoice": "ref = reference du document, jamais subdir",
+            "tax": "social contribution/tax form: subdir = the form's rowid, never ref",
+            "bank": "bank line: subdir = the line id, never ref",
+            "supplier_invoice": "ref = the document reference, never subdir",
         },
-        "montants": "Les montants sont en euros (float), jamais en centimes.",
-        "erreurs": (
-            "Les messages d'erreur Dolibarr d'origine (message + code HTTP) sont remontes tels quels "
-            "dans l'erreur d'outil, jamais remplaces par un 'Validation failed' generique."
+        "amounts": "Amounts are in euros (float), never in cents.",
+        "errors": (
+            "The original Dolibarr error messages (message + HTTP code) are surfaced as-is in the tool "
+            "error, never replaced by a generic 'Validation failed'."
         ),
-        "nommmage": (
-            "Pieces attachees conservees avec leur nom original dans Dolibarr ; original_file renvoye "
-            "par upload_document / get_documents sert pour download_document et delete_document."
+        "naming": (
+            "Attached files keep their original name in Dolibarr; the original_file returned by "
+            "upload_document / get_documents is used for download_document and delete_document."
         ),
     },
     "recurring_templates": {
         "tables": (
-            "llx_facture_fourn_rec / llx_facture_fourn_det_rec ne sont exposees par aucun endpoint REST "
-            "de Dolibarr (verifie sur les versions releasees : swagger sans route, classe API "
-            "SupplierInvoices sans methode templates). Les outils MCP get_supplier_invoice_templates / "
+            "llx_facture_fourn_rec / llx_facture_fourn_det_rec are not exposed by any Dolibarr REST "
+            "endpoint (checked on released versions: swagger without route, SupplierInvoices API class "
+            "without a templates method). The MCP tools get_supplier_invoice_templates / "
             "get_supplier_invoice_template / update_supplier_invoice_template / "
-            "update_supplier_invoice_template_line sont la voie officielle ; ils appellent la route "
-            "would-be supplierinvoices/templates et renvoient une erreur structuree pointant vers l'UI "
-            "quand l'endpoint est absent."
+            "update_supplier_invoice_template_line are the official path; they call the would-be "
+            "supplierinvoices/templates route and return a structured error pointing to the UI when "
+            "the endpoint is absent."
         ),
-        "semantique_revision": (
-            "Chaque brouillon genere copie les montants du modele au moment de la generation ; la ligne "
-            "doit etre mise a jour avant la generation (cron mensuel)."
+        "revision_semantics": (
+            "Each generated draft copies the template's amounts at generation time; the line must be "
+            "updated before generation (monthly cron)."
         ),
-        "lien_ui": "fourn/facture/card-rec.php?id={id} pour verification visuelle.",
+        "ui_link": "fourn/facture/card-rec.php?id={id} for visual verification.",
     },
     "conventions": {
         "social_contribution": (

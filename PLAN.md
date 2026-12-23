@@ -99,7 +99,11 @@ same commit as the code.
 - Dispatcher validation for `upload_document`: `ref`/`subdir` exclusivity (FR-10.1), imposed `modulepart`
   mapping tax/bank/supplier_invoice (FR-10.2), original Dolibarr errors surfaced as-is (FR-10.3).
 - `get_docs(topic?)` with topics `overview` (default, backward compatible), `documents`,
-  `recurring_templates`, `conventions` — French content (FR-11).
+  `recurring_templates`, `conventions` — English content (FR-11; originally French, translated on
+  `feat/docs-english`).
+- Done (branch `feat/docs-english`): `documents` / `recurring_templates` topics and overview notes
+  translated to English (keys and values); `conventions` topic translated with FR-15; bilingual
+  trigger words (FR-12.2) and the CNIL URL intentionally kept; tests updated.
 - Selftests: dispatch of each refusal case (ref+subdir together, wrong modulepart mapping, unknown topic
   falls back to overview). FR-10, FR-11.
 

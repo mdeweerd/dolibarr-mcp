@@ -264,7 +264,7 @@ agent gets them from the served schema and the dispatcher.
 ### FR-11 — `get_docs` topics
 
 - FR-11.1: `get_docs` gains an optional `topic` argument: `overview` (default) | `documents` |
-  `recurring_templates` | `conventions`.
+  `recurring_templates` | `conventions` | `category_filters` (FR-15.8).
 - FR-11.2: topic `documents` documents the `ref`/`subdir` exclusivity and the `modulepart` mapping
   (FR-10), plus the attachment naming convention.
 - FR-11.3: topic `recurring_templates` documents that `llx_facture_fourn_rec` /
@@ -276,8 +276,9 @@ agent gets them from the served schema and the dispatcher.
 - FR-11.4: topic `conventions` documents business conventions: one social charge (account 4111) per levy
   with end-of-quarter due date, unpaid at creation; supplier invoice link
   `fourn/facture/card.php?facid={id}`.
-- FR-11.5: content is served in French (primary client agents have French skills); the `overview` topic
-  lists the available topics.
+- FR-11.5: content is served in English (project documentation convention; revised from the original
+  French serving of FR-11, translated on branch `feat/docs-english`); the `overview` topic lists the
+  available topics.
 - FR-11.6: strict backward compatibility — `topic` is optional, default `overview` returns the same
   payload as before plus the topic list.
 

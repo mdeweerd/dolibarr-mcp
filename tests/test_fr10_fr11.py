@@ -161,9 +161,13 @@ async def test_get_docs_documents_topic():
     payload = json.loads(result[0].text)
     assert payload["topic"] == "documents"
     tc = payload["topic_content"]
-    assert "exclusif" in tc["ref_subdir_exclusif"]
-    assert tc["mapping_modulepart"]["tax"].startswith("fiche cotisation")
-    assert tc["mapping_modulepart"]["supplier_invoice"].startswith("ref = reference")
+    assert "mutually exclusive" in tc["ref_subdir_exclusive"]
+    assert tc["mapping_modulepart"]["tax"].startswith("social contribution/tax form")
+    assert tc["mapping_modulepart"]["supplier_invoice"].startswith("ref = the document reference")
+    assert tc["mapping_modulepart"]["bank"].startswith("bank line")
+    assert "euros" in tc["amounts"]
+    assert "Validation failed" in tc["errors"]
+    assert "original_file" in tc["naming"]
 
 
 @pytest.mark.asyncio
@@ -176,7 +180,8 @@ async def test_get_docs_recurring_templates_topic():
     assert payload["topic"] == "recurring_templates"
     tc = payload["topic_content"]
     assert "llx_facture_fourn_rec" in tc["tables"]
-    assert "card-rec.php" in tc["lien_ui"]
+    assert "card-rec.php" in tc["ui_link"]
+    assert "generation" in tc["revision_semantics"]
 
 
 @pytest.mark.asyncio
