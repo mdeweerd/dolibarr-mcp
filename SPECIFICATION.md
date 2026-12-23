@@ -306,6 +306,37 @@ agent gets them from the served schema and the dispatcher.
   `user_id` to query `users/info` (the authenticated API user) or provides a numeric `user_id` to
   query `users/{id}`; both send `includepermissions=1` and return the Dolibarr response unchanged.
 
+### FR-14 — API request throttling with a fair wait-queue
+
+The Dolibarr instance accepts a limited number of simultaneous API connections; the MCP server must
+never exceed a configurable share of them, and must share that share fairly between users and tools.
+
+- FR-14.1: configurable cap `mcp_api_max_concurrent` (env `MCP_API_MAX_CONCURRENT`, default `50`,
+  `0` disables throttling), defined like the other `Config` parameters (pydantic `Field`, env + `.env`).
+- FR-14.2: every tool-call API request passes through a module-level wait-queue hooked at the
+  `DolibarrClient._make_request` choke point (the client and its `aiohttp.ClientSession` are created
+  per call, so throttle state must be shared at module level). At most `mcp_api_max_concurrent`
+  requests are in flight; excess requests wait in the queue — none are rejected. A slot is held only
+  during the HTTP attempt itself: released during retry backoff, on any error, and on cancellation
+  (`try/finally`). This covers all client traffic including `dolibarr_raw_api` and the status-endpoint
+  fallback GET.
+- FR-14.3: per-user fairness with a CFS-style virtual runtime (`vruntime`) per authenticated user:
+  each served request advances the user's `vruntime` by the request cost, and the scheduler grants the
+  waiter with the lowest effective key. The user key is the OAuth `sub` claim
+  (`current_oauth_cache_key`, e.g. `usr:<id>`); in token/STDIO mode there is no identity, so all
+  requests share a single `anonymous` bucket. A user first seen starts at the current minimum
+  `vruntime`.
+- FR-14.4: per-tool dynamic cost weight — the request cost is `base_cost × tool_weight`, where
+  `tool_weight` grows with the tool's recent share of queue arrivals (exponential moving average).
+  The more frequent a tool, the more its requests are stalled; the mechanism is self-balancing because
+  a stalled tool's share decays.
+- FR-14.5: aging — the effective key is `vruntime − aging_rate × waited_seconds`, so the longer a
+  request waits, the higher its priority; wait time is bounded and no request starves. Ties break
+  FIFO by enqueue time.
+- FR-14.6: scope — the direct `aiohttp` calls in `oauth.py` (JWKS fetch, userinfo, per-user API-key
+  resolution) are authentication infrastructure, cached and low-volume, and do not pass through the
+  queue.
+
 ## Data model
 
 The server is stateless; it holds only:
@@ -314,6 +345,8 @@ The server is stateless; it holds only:
   loaded from environment and `.env`.
 - An `aiohttp.ClientSession` per run, authenticated with the `DOLAPIKEY` header.
 - MCP tool registry: a static dict of tool name → handler, filtered by policy at list time.
+- A module-level API throttle (FR-14): shared wait-queue state — in-flight count, per-user
+  `vruntime`, per-tool usage EMAs — held outside the per-call client instances.
 
 All business data lives in the Dolibarr instance; the server never persists it.
 
@@ -338,6 +371,9 @@ All business data lives in the Dolibarr instance; the server never persists it.
 - STDIO server starts and answers `tools/list` with the policy-filtered tool set.
 - HTTP server refuses non-loopback bind without authentication (OAuth2 issuer or `MCP_HTTP_TOKEN`).
 - Pre-commit hooks (`.pre-commit-config.yaml`) pass on all files.
+- Throttle unit tests (FR-14) cover: the concurrency cap is never exceeded, per-user fairness,
+  per-tool dynamic weighting, aging (bounded wait), slot release on error/cancellation, and the
+  disabled mode (`mcp_api_max_concurrent=0`).
 
 ## Out of scope
 
