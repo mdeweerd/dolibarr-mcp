@@ -27,6 +27,7 @@ development or configure the variables directly in the MCP host application that
 | `MCP_CORS_ORIGINS`                   | Comma-separated allowed browser origins; empty disables CORS.                                                                                                                                                    |
 | `MCP_READ_ONLY`                      | `true` exposes only read tools.                                                                                                                                                                                  |
 | `MCP_ENABLE_RAW_API`                 | `true` exposes the `dolibarr_raw_api` escape-hatch tool.                                                                                                                                                         |
+| `MCP_API_MAX_CONCURRENT`             | Maximum concurrent Dolibarr API requests (default `50`; `0` disables throttling). Excess requests wait in a fair per-user/per-tool queue (FR-14).                                                                 |
 
 ## Example `.env`
 

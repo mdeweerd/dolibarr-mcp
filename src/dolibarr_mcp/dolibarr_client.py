@@ -17,6 +17,7 @@ import aiohttp
 from aiohttp import ClientSession, ClientTimeout
 
 from .config import Config
+from .throttle import api_throttle, current_tool_name, current_user_key
 
 
 class DolibarrAPIError(Exception):
@@ -48,6 +49,8 @@ class DolibarrClient:
         self.ref_autogen_prefix = getattr(config, "ref_autogen_prefix", "AUTO")
         self.max_retries = getattr(config, "max_retries", 2)
         self.retry_backoff_seconds = getattr(config, "retry_backoff_seconds", 0.5)
+        # FR-14: shared throttle cap (module-level singleton; clients are per-call).
+        api_throttle.configure(getattr(config, "mcp_api_max_concurrent", 50))
 
         # Configure timeout
         self.timeout = ClientTimeout(total=30, connect=10)
@@ -356,8 +359,16 @@ class DolibarrClient:
 
         last_exception: Optional[Exception] = None
 
+        # FR-14: every HTTP attempt passes through the shared fair wait-queue;
+        # a slot is held only during the attempt itself (not during backoff).
+        user_key = current_user_key()
+        tool_name = current_tool_name.get() or "unknown"
+
         for attempt in range(self.max_retries + 1):
+            slot_held = False
             try:
+                await api_throttle.acquire(user_key, tool_name)
+                slot_held = True
                 if self.debug_mode:
                     self.logger.debug(
                         "Making %s request to %s with params=%s payload_keys=%s api_key=%s",
@@ -453,9 +464,15 @@ class DolibarrClient:
                     return response_data
 
             except aiohttp.ClientError as e:
+                if slot_held:
+                    # Released before the fallback GET and the backoff sleep.
+                    api_throttle.release()
+                    slot_held = False
                 last_exception = e
                 if endpoint == "status" and not url.endswith("/api/status"):
                     try:
+                        await api_throttle.acquire(user_key, tool_name)
+                        slot_held = True
                         alt_url = f"{self.base_url}/setup/modules"
                         self.logger.debug("Status failed, trying alternative: %s", alt_url)
 
@@ -464,6 +481,10 @@ class DolibarrClient:
                                 return {"success": 1, "dolibarr_version": "API Available", "api_version": "1.0"}
                     except Exception as alt_exc:  # pylint: disable=broad-except
                         last_exception = alt_exc
+                    finally:
+                        if slot_held:
+                            api_throttle.release()
+                            slot_held = False
 
                 if (
                     attempt < self.max_retries
@@ -479,6 +500,9 @@ class DolibarrClient:
             except Exception as e:  # pylint: disable=broad-except
                 last_exception = e
                 break
+            finally:
+                if slot_held:
+                    api_throttle.release()
 
         if isinstance(last_exception, DolibarrAPIError):
             raise last_exception

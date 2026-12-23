@@ -5,6 +5,14 @@ recorded in git history and CHANGELOG.md).
 
 ## In progress
 
+- [x] FR-14 — API request throttling with a fair wait-queue on branch `feat/api-throttling`:
+  `mcp_api_max_concurrent` (env `MCP_API_MAX_CONCURRENT`, default `50`, `0` disables); module-level
+  queue at the `DolibarrClient._make_request` choke point; CFS-style per-user `vruntime` (OAuth `sub`
+  claim, `anonymous` bucket in token/STDIO); per-tool dynamic cost weight (EMA of usage share);
+  aging (bounded wait); slot released on error/cancellation/backoff. Tests in
+  `tests/test_throttling.py`; bump version to next `YYYYMMDD.<idx>`; CHANGELOG entry. Spec: FR-14 in
+  `SPECIFICATION.md`. PRs and issues are handled separately afterwards.
+
 - [ ] FR-9.11 — third-party category feature: `get_thirdparties_by_category` tool + `set_thirdparty_category`
   fix (resolve category object type `customer`/`supplier` instead of invalid literal `thirdparty`).
   Mocked unit tests for type resolution, read/write endpoints, invalid type/action guards, dispatch.

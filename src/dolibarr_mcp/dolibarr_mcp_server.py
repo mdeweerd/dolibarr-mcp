@@ -56,6 +56,7 @@ from .oauth import (
     resolve_dolibarr_api_key,
     subject_user_id,
 )
+from .throttle import current_tool_name
 
 # Configure logging to stderr so it doesn't interfere with MCP protocol
 logging.basicConfig(
@@ -4933,6 +4934,7 @@ def _all_tools():
 @server.call_tool()
 async def handle_call_tool(name: str, arguments: dict):
     """Handle all tool calls using the DolibarrClient."""
+    current_tool_name.set(name)
 
     try:
         # Initialize the config and client
