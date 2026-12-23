@@ -8,6 +8,10 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ### Changed
 
+- `get_thirdparties_by_category` now requests `categories/{id}/objects` with `onlyids=1` (bare ids) and
+  fetches each third party via `GET /thirdparties/{id}`: `onlyids=0` is deprecated upstream (Dolibarr
+  logs a warning and hydrates full objects server-side, with out-of-memory risk). Stale category links
+  (e.g. third party moved from supplier to customer) are skipped.
 - BREAKING: `dolibarr_raw_api` is no longer exposed by default. Clients that relied on the raw
   passthrough tool must now set `MCP_ENABLE_RAW_API=true` to list and call it (it is also hidden in
   `MCP_READ_ONLY` mode).
