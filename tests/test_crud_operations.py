@@ -434,13 +434,15 @@ class TestCRUDOperations:
         with patch.object(client, "request") as mock_request:
             mock_request.side_effect = [
                 {"id": 7, "type": 2},  # resolve type -> customer
-                [{"id": 42, "name": "ACME"}],  # objects list
+                [42],  # objects list (onlyids=1 -> bare ids)
+                {"id": 42, "name": "ACME"},  # third party fetch
             ]
             result = await client.get_thirdparties_by_category(7)
         calls = mock_request.call_args_list
         assert calls[0].args == ("GET", "categories/7")
         assert calls[1].args == ("GET", "categories/7/objects")
-        assert calls[1].kwargs["params"] == {"type": "customer"}
+        assert calls[1].kwargs["params"] == {"type": "customer", "onlyids": 1}
+        assert calls[2].args == ("GET", "thirdparties/42")
         assert result == [{"id": 42, "name": "ACME"}]
 
     @pytest.mark.asyncio
@@ -448,12 +450,25 @@ class TestCRUDOperations:
         with patch.object(client, "request") as mock_request:
             mock_request.side_effect = [
                 {"id": 7, "type": 1},  # resolve type -> supplier
-                [{"id": 99, "name": "Supplier Corp"}],
+                [99],
+                {"id": 99, "name": "Supplier Corp"},
             ]
             result = await client.get_thirdparties_by_category(7)
         calls = mock_request.call_args_list
-        assert calls[1].kwargs["params"] == {"type": "supplier"}
+        assert calls[1].kwargs["params"] == {"type": "supplier", "onlyids": 1}
         assert result == [{"id": 99, "name": "Supplier Corp"}]
+
+    @pytest.mark.asyncio
+    async def test_get_thirdparties_by_category_skips_stale_link(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                {"id": 7, "type": 2},
+                [42, 43],
+                {"id": 42, "name": "ACME"},
+                DolibarrAPIError("not found", 404),
+            ]
+            result = await client.get_thirdparties_by_category(7)
+        assert result == [{"id": 42, "name": "ACME"}]
 
     @pytest.mark.asyncio
     async def test_get_thirdparties_by_category_non_list_returns_empty(self, client):
