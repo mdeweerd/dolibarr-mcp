@@ -176,6 +176,14 @@ class Config(BaseSettings):
         default=0.5,
     )
 
+    mcp_api_max_concurrent: int = Field(
+        description=(
+            "Maximum concurrent Dolibarr API requests across all tool calls (FR-14). "
+            "Excess requests wait in a fair per-user/per-tool queue; 0 disables throttling."
+        ),
+        default=50,
+    )
+
     @field_validator("dolibarr_url")
     @classmethod
     def validate_dolibarr_url(cls, v: str) -> str:
@@ -371,6 +379,14 @@ class Config(BaseSettings):
         if not 1 <= port <= 65535:
             raise ValueError("MCP_HTTP_PORT must be between 1 and 65535")
         return port
+
+    @field_validator("mcp_api_max_concurrent")
+    @classmethod
+    def validate_api_max_concurrent(cls, v: int) -> int:
+        """Validate the API throttle cap (0 disables throttling)."""
+        if v < 0:
+            raise ValueError("MCP_API_MAX_CONCURRENT must be >= 0 (0 disables throttling)")
+        return v
 
     @classmethod
     def from_env(cls) -> "Config":

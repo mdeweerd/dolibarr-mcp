@@ -88,7 +88,7 @@ then fix, then green; reviewer's RS256 scenarios re-verified; pre-commit + unit 
 ## Later / on demand
 
 - Additional Dolibarr resources not yet wrapped (e.g. proposals, bank accounts, stock).
-- Per-tool rate limiting or caching layer.
+- Caching layer.
 - Multi-instance support (several Dolibarr backends behind one server).
 
 These are deliberately not in the current phases; promote them by updating SPECIFICATION.md first, in the
@@ -121,3 +121,21 @@ same commit as the code.
 - Selftests: client endpoint choice + exact params, dispatch with omitted/explicit user_id, schema
   (user_id optional, additionalProperties=false), read-only policy availability. FR-13.
 - Done FR-13.1: client, tool registration, dispatch, documentation and tests delivered.
+
+## Phase 13 — API request throttling with a fair wait-queue (FR-14, done)
+
+The Dolibarr instance accepts a limited number of simultaneous API connections; cap the MCP server's
+share and share it fairly.
+
+- `mcp_api_max_concurrent` config (env `MCP_API_MAX_CONCURRENT`, default `50`, `0` disables) (FR-14.1).
+- Module-level wait-queue hooked at the `DolibarrClient._make_request` choke point; slot held only
+  during the HTTP attempt (FR-14.2).
+- Fairness: CFS-style per-user `vruntime` keyed on the OAuth `sub` claim (single `anonymous` bucket in
+  token/STDIO mode) (FR-14.3); per-tool dynamic cost weight from recent usage share, frequent tools
+  stalled more, self-balancing (FR-14.4); aging so wait time is bounded and nothing starves (FR-14.5).
+- `oauth.py` direct calls (JWKS, userinfo, key resolution) out of scope (FR-14.6).
+- Selftests in `tests/test_throttling.py`: cap never exceeded, per-user fairness, tool weighting,
+  aging, slot release on error/cancellation, disabled mode. FR-14.
+- Done FR-14: `src/dolibarr_mcp/throttle.py` (module-level singleton, per-waiter `asyncio.Event`,
+  injectable clock), config field + validator, client hook with slot held only per HTTP attempt,
+  `current_tool_name` set in `handle_call_tool`, 12 tests, docs + CHANGELOG, version `20261223.2`.

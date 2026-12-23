@@ -18,6 +18,13 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ### Added
 
+- API request throttling (FR-14): a module-level fair wait-queue at the `DolibarrClient._make_request`
+  choke point caps concurrent Dolibarr API requests at `MCP_API_MAX_CONCURRENT` (default `50`, `0`
+  disables throttling). A slot is held only during each HTTP attempt — released during retry backoff, on
+  any error and on cancellation. Waiting requests are scheduled by CFS-style per-user virtual runtime
+  (OAuth `sub` claim; a single `anonymous` bucket in token/STDIO mode), per-tool dynamic cost weight (EMA
+  of the tool's recent share of arrivals) and aging, so no user or tool starves.
+
 - `get_user_rights`: read-only diagnostic tool for Dolibarr 403 rights errors. Omits `user_id` to query
   `users/info` (the authenticated API user) or provides a numeric `user_id` to query `users/{id}`; both
   send `includepermissions=1` and return the Dolibarr response unchanged.
