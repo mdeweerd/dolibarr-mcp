@@ -163,7 +163,14 @@ def test_every_registered_tool_is_exposed_by_default():
     assert len(registered) > 90
     assert registered - allowed == {srv.RAW_API_TOOL}
     # the FR-9 tools reported missing by the client must be in the default listing
-    for name in ("get_docs", "feedback", "batch_update_customers", "get_categories", "set_thirdparty_category"):
+    for name in (
+        "get_docs",
+        "feedback",
+        "batch_update_customers",
+        "get_categories",
+        "get_thirdparties_by_category",
+        "set_thirdparty_category",
+    ):
         assert name in allowed, name
 
 

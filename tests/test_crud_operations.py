@@ -322,12 +322,54 @@ class TestCRUDOperations:
     async def test_get_categories_sends_type_param(self, client):
         with patch.object(client, "request") as mock_request:
             mock_request.return_value = [{"id": 7, "label": "Closed in Sirene", "type": 2}]
-            rows = await client.get_categories(type="thirdparty", limit=50)
+            rows = await client.get_categories(type="customer", limit=50)
+        mock_request.assert_called_once()
         assert mock_request.call_args.args[1] == "categories"
         params = mock_request.call_args.kwargs["params"]
-        assert params["type"] == "thirdparty"
+        assert params["type"] == "customer"
         assert params["limit"] == 50
         assert rows[0]["label"] == "Closed in Sirene"
+
+    @pytest.mark.asyncio
+    async def test_get_categories_thirdparty_alias_queries_both_families(self, client):
+        """Default 'thirdparty' fans out to customer + supplier; Dolibarr rejects the literal type."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                [{"id": 7, "label": "Closed in Sirene", "type": 2}],  # customer family
+                [{"id": 9, "label": "Vendor tag", "type": 1}],  # supplier family
+            ]
+            rows = await client.get_categories(limit=50)
+        calls = mock_request.call_args_list
+        assert len(calls) == 2
+        assert calls[0].args == ("GET", "categories")
+        assert calls[0].kwargs["params"] == {"limit": 50, "type": "customer"}
+        assert calls[1].kwargs["params"] == {"limit": 50, "type": "supplier"}
+        assert [r["id"] for r in rows] == [7, 9]
+
+    @pytest.mark.asyncio
+    async def test_get_categories_thirdparty_alias_caps_combined_limit(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                [{"id": 1}, {"id": 2}, {"id": 3}],
+                [{"id": 4}, {"id": 5}],
+            ]
+            rows = await client.get_categories(limit=4)
+        assert [r["id"] for r in rows] == [1, 2, 3, 4]
+
+    @pytest.mark.asyncio
+    async def test_get_categories_thirdparty_alias_limit_zero_returns_all(self, client):
+        """limit=0 means no cap (as for explicit types): both family calls happen, all rows returned."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                [{"id": 1}, {"id": 2}],
+                [{"id": 3}],
+            ]
+            rows = await client.get_categories(limit=0)
+        calls = mock_request.call_args_list
+        assert len(calls) == 2
+        assert calls[0].kwargs["params"] == {"limit": 0, "type": "customer"}
+        assert calls[1].kwargs["params"] == {"limit": 0, "type": "supplier"}
+        assert [r["id"] for r in rows] == [1, 2, 3]
 
     @pytest.mark.asyncio
     async def test_get_categories_empty_list_returns_empty(self, client):
@@ -344,11 +386,15 @@ class TestCRUDOperations:
     )
     async def test_set_thirdparty_category_endpoint(self, client, action, method):
         with patch.object(client, "request") as mock_request:
-            mock_request.return_value = {"success": True}
+            mock_request.side_effect = [
+                {"id": 7, "type": 2},  # _resolve_category_type: GET categories/7
+                {"success": True},  # POST|DELETE objects call
+            ]
             await client.set_thirdparty_category(42, 7, action=action)
-        call = mock_request.call_args
-        assert call.args[0] == method
-        assert call.args[1] == "categories/7/objects/thirdparty/42"
+        calls = mock_request.call_args_list
+        assert calls[0].args == ("GET", "categories/7")
+        assert calls[1].args[0] == method
+        assert calls[1].args[1] == "categories/7/objects/customer/42"
 
     @pytest.mark.asyncio
     async def test_set_thirdparty_category_rejects_bad_action(self, client):
@@ -356,6 +402,87 @@ class TestCRUDOperations:
             with pytest.raises(ValueError, match="action"):
                 await client.set_thirdparty_category(42, 7, action="drop")
             mock_request.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "raw_type, expected",
+        [
+            (1, "supplier"),
+            ("1", "supplier"),
+            ("supplier", "supplier"),
+            (2, "customer"),
+            ("2", "customer"),
+            ("customer", "customer"),
+        ],
+    )
+    async def test_resolve_category_type(self, client, raw_type, expected):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"id": 7, "type": raw_type}
+            result = await client._resolve_category_type(7)
+        assert result == expected
+        mock_request.assert_called_once_with("GET", "categories/7")
+
+    @pytest.mark.asyncio
+    async def test_resolve_category_type_rejects_unsupported(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"id": 7, "type": 3}
+            with pytest.raises(ValueError, match="unsupported type"):
+                await client._resolve_category_type(7)
+
+    @pytest.mark.asyncio
+    async def test_get_thirdparties_by_category_customer(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                {"id": 7, "type": 2},  # resolve type -> customer
+                [{"id": 42, "name": "ACME"}],  # objects list
+            ]
+            result = await client.get_thirdparties_by_category(7)
+        calls = mock_request.call_args_list
+        assert calls[0].args == ("GET", "categories/7")
+        assert calls[1].args == ("GET", "categories/7/objects")
+        assert calls[1].kwargs["params"] == {"type": "customer"}
+        assert result == [{"id": 42, "name": "ACME"}]
+
+    @pytest.mark.asyncio
+    async def test_get_thirdparties_by_category_supplier(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                {"id": 7, "type": 1},  # resolve type -> supplier
+                [{"id": 99, "name": "Supplier Corp"}],
+            ]
+            result = await client.get_thirdparties_by_category(7)
+        calls = mock_request.call_args_list
+        assert calls[1].kwargs["params"] == {"type": "supplier"}
+        assert result == [{"id": 99, "name": "Supplier Corp"}]
+
+    @pytest.mark.asyncio
+    async def test_get_thirdparties_by_category_non_list_returns_empty(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                {"id": 7, "type": 2},
+                {"error": "not a list"},
+            ]
+            result = await client.get_thirdparties_by_category(7)
+        assert result == []
+
+    @pytest.mark.asyncio
+    async def test_get_thirdparties_by_category_invalid_type_prevents_objects_call(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"id": 7, "type": 99}
+            with pytest.raises(ValueError, match="unsupported type"):
+                await client.get_thirdparties_by_category(7)
+        # Only the category GET was called, never the objects endpoint
+        assert mock_request.call_count == 1
+        assert mock_request.call_args.args == ("GET", "categories/7")
+
+    @pytest.mark.asyncio
+    async def test_set_thirdparty_category_invalid_type_prevents_write(self, client):
+        with patch.object(client, "request") as mock_request:
+            mock_request.return_value = {"id": 7, "type": "product"}
+            with pytest.raises(ValueError, match="unsupported type"):
+                await client.set_thirdparty_category(42, 7, action="add")
+        assert mock_request.call_count == 1
+        assert mock_request.call_args.args == ("GET", "categories/7")
 
     # Product CRUD Tests
 

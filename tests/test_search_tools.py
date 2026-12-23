@@ -228,6 +228,18 @@ async def test_set_thirdparty_category_rejects_bad_action():
 
 
 @pytest.mark.asyncio
+async def test_get_thirdparties_by_category_dispatch():
+    with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
+        mock_instance = MockClient.return_value
+        mock_instance.__aenter__.return_value = mock_instance
+        mock_instance.get_thirdparties_by_category = AsyncMock(return_value=[{"id": 42, "name": "ACME"}])
+
+        await handle_call_tool("get_thirdparties_by_category", {"category_id": 7})
+
+        mock_instance.get_thirdparties_by_category.assert_called_once_with(7)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("query", ["ACME (SARL)", "ACME (SARL", "ACME) SARL"])
 async def test_search_customers_parens_become_like_wildcard(query):
     # Dolibarr's sqlfilters parser forbids parentheses inside criterion values:
