@@ -34,6 +34,28 @@ class DolibarrValidationError(DolibarrAPIError):
     """Raised for validation failures (client-side pre-checks or HTTP 400 from Dolibarr)."""
 
 
+# Shared escaping helper for sqlfilters values (FR-15.9): ONE implementation, used by
+# the client and imported by the server. LIKE wildcard substitution, NOT literal
+# escaping: a literal apostrophe never matches inside a quoted sqlfilters value (and
+# would close the quoted string), and Dolibarr's parser forbids parentheses inside
+# criterion values (HTTP 400 "Bad syntax of the search string"), so both are replaced
+# by the LIKE single-character wildcard ``_``. ``%`` and ``_`` already present in the
+# value REMAIN wildcards — this helper does not preserve literal search text.
+_SQLFILTER_REPLACED_CHARS = ("'", "’", "‘", "(", ")")
+
+
+def escape_sqlfilter_value(value: str) -> str:
+    """Make a user value safe inside a quoted value of Dolibarr sqlfilters.
+
+    Apostrophes (straight or typographic) and parentheses are replaced by the
+    LIKE single-character wildcard ``_``. This is wildcard substitution, not
+    literal escaping: ``%`` and ``_`` in the value keep their LIKE meaning.
+    """
+    for char in _SQLFILTER_REPLACED_CHARS:
+        value = value.replace(char, "_")
+    return value
+
+
 class DolibarrClient:
     """Professional Dolibarr API client with comprehensive functionality."""
 
@@ -646,6 +668,18 @@ class DolibarrClient:
         if page and page > 1:
             params["page"] = page - 1
 
+    @staticmethod
+    def _validate_list_window(limit: int, page: int) -> None:
+        """Enforce the bounded window of the category-aware list paths (FR-15.4).
+
+        ``1 <= limit <= 200`` and ``page >= 1``; ``limit=0`` (which upstream reads
+        as "no LIMIT clause") is rejected on these paths.
+        """
+        if not 1 <= int(limit) <= 200:
+            raise ValueError(f"limit must be between 1 and 200 (got {limit!r})")
+        if int(page) < 1:
+            raise ValueError(f"page must be >= 1 (got {page!r})")
+
     async def get_users(self, limit: int = 100, page: int = 1) -> List[Dict[str, Any]]:
         """Get list of users (``page`` starts at 1)."""
         params: Dict[str, Any] = {"limit": limit}
@@ -698,17 +732,31 @@ class DolibarrClient:
     # CUSTOMER/THIRD PARTY MANAGEMENT
     # ============================================================================
 
-    async def search_customers(self, sqlfilters: str, limit: int = 20) -> List[Dict[str, Any]]:
-        """Search customers using SQL filters."""
-        params = {"limit": limit, "sqlfilters": sqlfilters}
-        result = await self.request("GET", "thirdparties", params=params)
-        return result if isinstance(result, list) else []
+    async def search_customers(self, sqlfilters: str, limit: int = 20, category_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Search customers using SQL filters.
 
-    async def search_thirdparties(self, sqlfilters: str, limit: int = 20) -> List[Dict[str, Any]]:
-        """Search third parties (customers, suppliers, or both) using SQL filters."""
-        params = {"limit": limit, "sqlfilters": sqlfilters}
-        result = await self.request("GET", "thirdparties", params=params)
-        return result if isinstance(result, list) else []
+        ``category_id`` maps to the upstream ``category`` parameter (native tag
+        filter, ANDed with ``sqlfilters`` upstream).
+        """
+        self._validate_list_window(limit, 1)
+        params: Dict[str, Any] = {"limit": limit, "sqlfilters": sqlfilters}
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("thirdparties", params)
+
+    async def search_thirdparties(
+        self, sqlfilters: str, limit: int = 20, category_id: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """Search third parties (customers, suppliers, or both) using SQL filters.
+
+        ``category_id`` maps to the upstream ``category`` parameter (native tag
+        filter, ANDed with ``sqlfilters`` upstream).
+        """
+        self._validate_list_window(limit, 1)
+        params: Dict[str, Any] = {"limit": limit, "sqlfilters": sqlfilters}
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("thirdparties", params)
 
     # Allowlist of thirdparty fields that ``get_customers(fields=...)`` may project.
     CUSTOMER_LIST_FIELDS = (
@@ -742,6 +790,8 @@ class DolibarrClient:
         fields: Optional[List[str]] = None,
         town_contains: Optional[str] = None,
         ids: Optional[List[int]] = None,
+        category_id: Optional[int] = None,
+        mode: int = 0,
     ) -> List[Dict[str, Any]]:
         """Get list of customers/third parties (``page`` starts at 1).
 
@@ -757,14 +807,21 @@ class DolibarrClient:
         at most ``LOCAL_FILTER_MAX_PAGES`` upstream pages scanned). ``ids``
         restricts the list to the given rowids in ONE call (sqlfilters on
         ``t.rowid``) — re-read a known batch instead of one get_customer_by_id
-        per record.
+        per record. ``category_id`` maps to the upstream ``category`` parameter
+        (native tag filter) and ``mode`` to the upstream ``mode`` parameter:
+        0=pure category membership (either thirdparty category table, default),
+        1=current customers, 4=current suppliers. ``mode`` is sent even without
+        ``category_id`` (upstream treats 0 exactly like an absent parameter).
         """
+        self._validate_list_window(limit, page)
         if fields:
             unknown = [f for f in fields if f not in self.CUSTOMER_LIST_FIELDS]
             if unknown:
                 raise ValueError(f"Unknown fields: {unknown} (allowlist: {list(self.CUSTOMER_LIST_FIELDS)})")
 
-        params: Dict[str, Any] = {"limit": limit}
+        params: Dict[str, Any] = {"limit": limit, "mode": int(mode)}
+        if category_id is not None:
+            params["category"] = int(category_id)
         filters = []
         if client is not None:
             filters.append(f"(t.client:=:{int(client)})")
@@ -786,8 +843,7 @@ class DolibarrClient:
 
         if town_contains is None:
             self._apply_page(params, page)
-            result = await self.request("GET", "thirdparties", params=params)
-            rows: List[Dict[str, Any]] = result if isinstance(result, list) else []
+            rows: List[Dict[str, Any]] = await self._get_list("thirdparties", params)
         else:
             rows = await self._get_customers_town_contains(params, limit, town_contains)
         if fields:
@@ -824,6 +880,21 @@ class DolibarrClient:
             if len(batch) < per_page:
                 break  # last upstream page
         return matches[:limit]
+
+    async def get_suppliers(self, limit: int = 100, page: int = 1, category_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Get list of suppliers (``page`` starts at 1).
+
+        ``GET /thirdparties`` with ``mode=4`` FIXED (current suppliers,
+        ``t.fournisseur = 1``). ``category_id`` maps to the upstream ``category``
+        parameter: with ``mode=4`` the category is matched in the supplier
+        category table (``llx_categorie_fournisseur``) only.
+        """
+        self._validate_list_window(limit, page)
+        params: Dict[str, Any] = {"limit": int(limit), "mode": 4}
+        self._apply_page(params, page)
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("thirdparties", params)
 
     async def get_customer_by_id(self, customer_id: int) -> Dict[str, Any]:
         """Get specific customer by ID."""
@@ -964,36 +1035,48 @@ class DolibarrClient:
             return "customer"
         raise ValueError(f"Category {category_id} has unsupported type {raw_type!r} (expected customer or supplier)")
 
-    async def get_thirdparties_by_category(self, category_id: int) -> List[Dict[str, Any]]:
-        """List all third parties linked to a category/tag.
+    async def get_thirdparties_by_category(
+        self, category_id: int, limit: int = 100, page: int = 1, mode: int = 0
+    ) -> List[Dict[str, Any]]:
+        """List ONE page of third parties linked to a category/tag.
 
-        Resolves the category's object type (customer or supplier) then GETs
-        ``categories/{category_id}/objects?type={resolved_type}&onlyids=1``.
-        ``onlyids=1`` (bare ids) is used because ``onlyids=0`` is deprecated
-        upstream (it hydrates full objects server-side, with out-of-memory risk);
-        each third party is then fetched via ``GET /thirdparties/{id}``.
+        BREAKING (FR-15.3): returns one page instead of all rows — callers page
+        until a short page or []. GETs ``/thirdparties`` with the native
+        ``category``/``mode``/``limit``/``page`` parameters; the per-ID fetch loop
+        over ``categories/{id}/objects`` is removed. ``mode``: 0=pure category
+        membership matching either thirdparty category table (default, keeps the
+        old resolved-type meaning), 1=current customers, 4=current suppliers.
         """
-        resolved_type = await self._resolve_category_type(category_id)
+        self._validate_list_window(limit, page)
+        params: Dict[str, Any] = {"limit": int(limit), "category": int(category_id), "mode": int(mode)}
+        self._apply_page(params, page)
+        return await self._get_list("thirdparties", params)
+
+    # Object types accepted by ``GET /categories/{id}/objects`` upstream
+    # (categorie.class.php MAP_OBJ_CLASS: 'thirdparty' is NOT one of them —
+    # thirdparty tags are the 'customer'/'supplier' families).
+    CATEGORY_OBJECT_TYPES = ("customer", "supplier", "product", "contact", "project", "member", "ticket")
+
+    async def category_has_objects(self, category_id: int, type: str) -> bool:
+        """Return True when a category/tag links at least one object of ``type``.
+
+        Existence-only wrapper around ``GET /categories/{id}/objects`` with
+        ``onlyids=1``: returns a BOOLEAN, never the objects or the ID list.
+        WARNING: Dolibarr still transfers every matching ID — the upstream method
+        exposes no limit/offset, so prefer the related list tool with
+        ``category_id``, ``limit=1``, ``page=1`` when only existence matters.
+        ``type`` is the Dolibarr object type string, validated against
+        ``CATEGORY_OBJECT_TYPES``. A 404 (unknown category) propagates as
+        ``DolibarrAPIError``.
+        """
+        if type not in self.CATEGORY_OBJECT_TYPES:
+            raise ValueError(f"Invalid type: {type!r} (expected one of {list(self.CATEGORY_OBJECT_TYPES)})")
         result = await self.request(
             "GET",
             f"categories/{int(category_id)}/objects",
-            params={"type": resolved_type, "onlyids": 1},
+            params={"type": type, "onlyids": 1},
         )
-        if not isinstance(result, list):
-            return []
-
-        async def _fetch(item: Any) -> Optional[Dict[str, Any]]:
-            if isinstance(item, dict):
-                return item  # tolerate servers ignoring onlyids
-            try:
-                fetched = await self.request("GET", f"thirdparties/{int(item)}")
-            except DolibarrAPIError:
-                # Stale link (e.g. third party moved from supplier to customer): skip, like Dolibarr does.
-                return None
-            return fetched if isinstance(fetched, dict) else None
-
-        thirdparties = await asyncio.gather(*[_fetch(item) for item in result])
-        return [tp for tp in thirdparties if tp is not None]
+        return isinstance(result, list) and len(result) > 0
 
     async def set_thirdparty_category(self, customer_id: int, category_id: int, action: str = "add") -> Dict[str, Any]:
         """Link (``action='add'``) or unlink (``action='remove'``) a category tag on a third party.
@@ -1011,17 +1094,30 @@ class DolibarrClient:
     # PRODUCT MANAGEMENT
     # ============================================================================
 
-    async def search_products(self, sqlfilters: str, limit: int = 20) -> List[Dict[str, Any]]:
-        """Search products using SQL filters."""
-        params = {"limit": limit, "sqlfilters": sqlfilters}
-        result = await self.request("GET", "products", params=params)
-        return result if isinstance(result, list) else []
+    async def search_products(self, sqlfilters: str, limit: int = 20, category_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Search products using SQL filters.
 
-    async def get_products(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Get list of products."""
-        params = {"limit": limit}
-        result = await self.request("GET", "products", params=params)
-        return result if isinstance(result, list) else []
+        ``category_id`` maps to the upstream ``category`` parameter (native tag
+        filter, ANDed with ``sqlfilters`` upstream).
+        """
+        self._validate_list_window(limit, 1)
+        params: Dict[str, Any] = {"limit": limit, "sqlfilters": sqlfilters}
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("products", params)
+
+    async def get_products(self, limit: int = 100, page: int = 1, category_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Get list of products (``page`` starts at 1).
+
+        ``category_id`` maps to the upstream ``category`` parameter (native
+        product tag filter, ``llx_categorie_product``).
+        """
+        self._validate_list_window(limit, page)
+        params: Dict[str, Any] = {"limit": int(limit)}
+        self._apply_page(params, page)
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("products", params)
 
     async def get_product_by_id(self, product_id: int) -> Dict[str, Any]:
         """Get specific product by ID."""
@@ -2663,11 +2759,31 @@ class DolibarrClient:
     # CONTACT MANAGEMENT
     # ============================================================================
 
-    async def get_contacts(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Get list of contacts."""
-        params = {"limit": limit}
-        result = await self.request("GET", "contacts", params=params)
-        return result if isinstance(result, list) else []
+    async def get_contacts(
+        self,
+        limit: int = 100,
+        page: int = 1,
+        category_id: Optional[int] = None,
+        thirdparty_ids: Optional[List[int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Get list of contacts (``page`` starts at 1).
+
+        ``category_id`` maps to the upstream ``category`` parameter (native
+        contact tag filter, ``llx_categorie_contact`` — contact categories do
+        NOT inherit the parent thirdparty's categories). ``thirdparty_ids``
+        restricts the list to the given third parties (upstream
+        ``thirdparty_ids`` parameter, sent as a comma-separated list of ints).
+        """
+        self._validate_list_window(limit, page)
+        params: Dict[str, Any] = {"limit": int(limit)}
+        self._apply_page(params, page)
+        if category_id is not None:
+            params["category"] = int(category_id)
+        if thirdparty_ids is not None:
+            if not thirdparty_ids:
+                return []
+            params["thirdparty_ids"] = ",".join(str(int(i)) for i in thirdparty_ids)
+        return await self._get_list("contacts", params)
 
     async def get_contact_by_id(self, contact_id: int) -> Dict[str, Any]:
         """Get specific contact by ID."""
@@ -2708,27 +2824,44 @@ class DolibarrClient:
     # ============================================================================
 
     async def get_projects(
-        self, limit: int = 100, page: int = 1, status: Optional[int] = None, ref: Optional[str] = None
+        self,
+        limit: int = 100,
+        page: int = 1,
+        status: Optional[int] = None,
+        ref: Optional[str] = None,
+        category_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """Get list of projects (``page`` starts at 1). ``ref`` filters on the project number by prefix."""
-        params: Dict[str, Any] = {"limit": limit}
+        """Get list of projects (``page`` starts at 1). ``ref`` filters on the project number by prefix.
+
+        ``category_id`` maps to the upstream ``category`` parameter (native
+        project tag filter, ``llx_categorie_project``).
+        """
+        self._validate_list_window(limit, page)
+        params: Dict[str, Any] = {"limit": int(limit)}
         self._apply_page(params, page)
         if status is not None:
             params["status"] = status
+        if category_id is not None:
+            params["category"] = int(category_id)
         if ref:
             params["sqlfilters"] = f"(t.ref:like:'{self._escape_like_value(ref)}%')"
-        result = await self.request("GET", "projects", params=params)
-        return result if isinstance(result, list) else []
+        return await self._get_list("projects", params)
 
     async def get_project_by_id(self, project_id: int) -> Dict[str, Any]:
         """Get specific project by ID."""
         return await self.request("GET", f"projects/{project_id}")
 
-    async def search_projects(self, sqlfilters: str, limit: int = 20) -> List[Dict[str, Any]]:
-        """Search projects using SQL filters."""
-        params = {"limit": limit, "sqlfilters": sqlfilters}
-        result = await self.request("GET", "projects", params=params)
-        return result if isinstance(result, list) else []
+    async def search_projects(self, sqlfilters: str, limit: int = 20, category_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Search projects using SQL filters.
+
+        ``category_id`` maps to the upstream ``category`` parameter (native tag
+        filter, ANDed with ``sqlfilters`` upstream).
+        """
+        self._validate_list_window(limit, 1)
+        params: Dict[str, Any] = {"limit": limit, "sqlfilters": sqlfilters}
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("projects", params)
 
     async def create_project(self, data: Optional[Dict[str, Any]] = None, **kwargs) -> Dict[str, Any]:
         """Create a new project."""
@@ -3192,6 +3325,23 @@ class DolibarrClient:
             if exc.status_code == 404:
                 return {"success": {"code": 200, "message": f"File not found (already deleted): {original_file}"}}
             raise
+
+    # ============================================================================
+    # MEMBER MANAGEMENT
+    # ============================================================================
+
+    async def get_members(self, limit: int = 100, page: int = 1, category_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Get list of members (``page`` starts at 1).
+
+        ``category_id`` maps to the upstream ``category`` parameter (native
+        member tag filter, ``llx_categorie_member``).
+        """
+        self._validate_list_window(limit, page)
+        params: Dict[str, Any] = {"limit": int(limit)}
+        self._apply_page(params, page)
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("members", params)
 
     # ============================================================================
     # TICKET MANAGEMENT

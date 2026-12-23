@@ -46,6 +46,7 @@ from . import __version__
 from . import oauth as oauth_module
 from .config import Config
 from .dolibarr_client import DolibarrAPIError, DolibarrClient
+from .dolibarr_client import escape_sqlfilter_value as _escape_sqlfilter
 from .oauth import (
     OAuthAuthMiddleware,
     SmartAuthTokenValidator,
@@ -77,52 +78,27 @@ def _error_result(payload: dict) -> CallToolResult:
     )
 
 
-_APOSTROPHES = ("'", "\u2019", "\u2018")
-# Dolibarr's sqlfilters parser (forgeSQLFromUniversalSearchCriteria) matches each
-# criterion with \((field:op:[^\(\)]+)\): a parenthesis INSIDE a value makes the
-# whole filter fail with HTTP 400 "Bad syntax of the search string".
-_PARENS = ("(", ")")
-
-
-def _escape_sqlfilter(value: str) -> str:
-    """Make a user value safe inside a quoted ``like`` value of Dolibarr sqlfilters.
-
-    Dolibarr's sqlfilters cannot match a literal apostrophe: doubled (''),
-    backslash-escaped (\\') or raw, a quote inside the value never matches
-    (checked on Dolibarr 21), so a search for "O'BRIEN" returned 404.
-    Apostrophes (straight or typographic) are replaced by the LIKE single-
-    character wildcard ``_``, which matches the stored apostrophe and also
-    keeps the value from closing the quoted string. Parentheses get the same
-    treatment: the parser forbids them inside criterion values, so a query
-    like "ACME (SARL)" would otherwise make Dolibarr reject the whole
-    sqlfilters with a 400.
-    """
-    for apostrophe in _APOSTROPHES:
-        value = value.replace(apostrophe, "_")
-    for paren in _PARENS:
-        value = value.replace(paren, "_")
-    return value
-
-
 INVOICE_LIST_MAX_LIMIT = 200
 # Static knowledge served by the ``get_docs`` tool (FR-9.8): wrapped endpoints, pagination limits, quirks.
 _SERVER_DOCS = {
     "wrapped_endpoints": {
         "status": "get_status, test_connection, get_docs",
         "thirdparties": (
-            "get_customers (client/idprof2_empty/sort/fields filters), get_customer_by_id, create_customer, "
+            "get_customers (client/idprof2_empty/sort/fields filters, category_id + mode), get_suppliers "
+            "(mode=4 fixed, category_id), get_customer_by_id, create_customer, "
             "update_customer, batch_update_customers, delete_customer, search_customers, search_thirdparties "
-            "(query/siren/siret), get_categories, get_thirdparties_by_category, set_thirdparty_category"
+            "(query/siren/siret), get_categories, get_thirdparties_by_category (one page), set_thirdparty_category"
         ),
-        "products": "get_products, get_product_by_id, create_product, update_product, delete_product, search_products_by_ref, search_products_by_label, resolve_product_ref",
+        "products": "get_products (page + category_id), get_product_by_id, create_product, update_product, delete_product, search_products_by_ref, search_products_by_label, resolve_product_ref",
         "invoices": "get_invoices, get_invoice_by_id, create_invoice, create_invoice_draft, update_invoice, delete_invoice, add_invoice_line, update_invoice_line, delete_invoice_line, search_invoice_lines, get_invoice_payments, pay_invoice",
         "orders": "get_orders (ref filter), get_order_by_id, create_order, update_order, delete_order",
-        "projects": "get_projects (ref filter), get_project_by_id, create_project, update_project, delete_project, search_projects, create_task, task timespent tools",
-        "contacts": "get_contacts, get_contact_by_id, create_contact, update_contact, delete_contact",
+        "projects": "get_projects (ref + category_id filters), get_project_by_id, create_project, update_project, delete_project, search_projects, create_task, task timespent tools",
+        "contacts": "get_contacts (page + category_id + thirdparty_ids), get_contact_by_id, create_contact, update_contact, delete_contact",
+        "members": "get_members (page + category_id)",
         "users": "get_users, get_user_by_id, get_user_rights, create_user, update_user, delete_user",
         "documents": "get_documents (filename_contains filter), download_document, upload_document, delete_document",
         "tickets": "get_tickets, get_ticket_by_ref, search_tickets, create_ticket, add_ticket_message, update_ticket",
-        "categories": "get_categories, get_thirdparties_by_category, set_thirdparty_category",
+        "categories": "get_categories, get_thirdparties_by_category (one page via /thirdparties), set_thirdparty_category, category_has_objects (existence-only boolean)",
         "supplier_invoices": "get_supplier_invoices, create_supplier_invoice, supplier invoice lines/validate/pay, supplier invoice templates",
         "supplier_proposals": (
             "get_supplier_proposals, get_supplier_proposal_by_id, create_supplier_proposal, "
@@ -250,6 +226,58 @@ _DOCS_TOPICS: dict[str, Any] = {
             "debit, due at the end of the quarter, unpaid at creation."
         ),
         "supplier_invoice_link": "fourn/facture/card.php?facid={id}",
+    },
+    "category_filters": {
+        "routing": (
+            "Filter by category/tag (MCP argument category_id -> upstream 'category' parameter): "
+            "get_members -> GET /members ; get_customers (category_id + mode) and get_suppliers (mode=4 "
+            "fixed) -> GET /thirdparties ; get_products -> GET /products ; get_contacts -> GET /contacts ; "
+            "get_projects -> GET /projects ; get_thirdparties_by_category -> GET /thirdparties (category + "
+            "mode + limit + page, ONE page). The same category_id argument applies to the search variants "
+            "on those endpoints: search_customers / search_thirdparties (GET /thirdparties), "
+            "search_products_by_ref / search_products_by_label (GET /products), search_projects "
+            "(GET /projects) — ANDed with their search conditions. get_tickets and search_tickets have "
+            "NO native category filter. Resolve a tag label to its category_id with get_categories."
+        ),
+        "mode_thirdparties": (
+            "On GET /thirdparties: mode=1 current customers (t.client IN 1,3), mode=4 current suppliers "
+            "(t.fournisseur=1), mode=0 (default) pure category membership in either the customer OR the "
+            "supplier category table. Category membership does not imply current customer/supplier "
+            "status, and vice versa."
+        ),
+        "existence": (
+            "Check that a category contains objects: prefer the related list tool with category_id, "
+            "limit=1, page=1 (a single row transferred). category_has_objects(category_id, type) wraps "
+            "GET /categories/{id}/objects with onlyids=1 and returns a BOOLEAN, but Dolibarr still "
+            "transfers every matching ID (no limit/offset upstream): reserve it for sparsely filled "
+            "categories. type = 'customer', 'supplier', 'product', 'contact', 'project', 'member' or "
+            "'ticket' (thirdparty tags are the 'customer'/'supplier' families)."
+        ),
+        "pagination": (
+            "MCP pages start at 1 and are translated to Dolibarr's 0-based page; 1 <= limit <= 200 and "
+            "page >= 1 (limit=0 is rejected on these paths). Page until a short page or []. New "
+            "conditions combine with the existing status/search conditions (AND)."
+        ),
+        "contacts_limitation": (
+            "No parent_category_id on get_contacts: contact categories use the categorie_contact table "
+            "and do NOT inherit the parent thirdparty's categories. Two-step recipe: 1) "
+            "get_customers(category_id=...) to resolve the third parties of the category, 2) "
+            "get_contacts(thirdparty_ids=[...]) with those IDs. Limits: the ID list from step 1 is "
+            "unbounded (global limit/page semantics cannot be preserved without silent truncation); "
+            "for contacts themselves tagged, get_contacts(category_id=...) remains native."
+        ),
+        "tickets_limitation": (
+            "No category_id on get_tickets: the ticket list has no category join, the filter parser "
+            "forbids parentheses/subqueries in criterion values, and a two-step ID list would leave the "
+            "first ID read unbounded (URL length limits). Custom SQL or a custom endpoint is needed; "
+            "never convert category_id into a SQL subquery."
+        ),
+        "sqlfilters": (
+            "Further typed filters may use sqlfilters ONLY on the endpoints that support them; raw SQL "
+            "stays out of the public tool API (no dolibarr_raw_api by default). Values escaped by the "
+            "shared helper replace apostrophes and parentheses with the LIKE wildcard '_': this is NOT "
+            "literal text preservation ('%' and '_' remain wildcards)."
+        ),
     },
 }
 
@@ -1079,15 +1107,16 @@ def _all_tools():
                 "idprof1/idprof2, not 'siren'/'siret'). Optional 'topic' selects a focused document: "
                 "'overview' (default, lists all topics), 'documents' (upload contract: ref/subdir exclusivity, "
                 "modulepart mapping), 'recurring_templates' (supplier recurring invoice templates semantics), "
-                "'conventions' (business conventions). Call this to understand the tool surface instead of "
-                "exploring the raw API."
+                "'conventions' (business conventions), 'category_filters' (category/tag routing table, mode "
+                "semantics, existence checks, pagination rules, contact and ticket limitations). Call this "
+                "to understand the tool surface instead of exploring the raw API."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "enum": ["overview", "documents", "recurring_templates", "conventions"],
+                        "enum": ["overview", "documents", "recurring_templates", "conventions", "category_filters"],
                         "description": "Topic to return (default: 'overview'). Unknown values fall back to 'overview'.",
                         "default": "overview",
                     },
@@ -1123,7 +1152,9 @@ def _all_tools():
             description=(
                 "Search products by (partial) reference. Use this when a product reference appears in the text "
                 "but may be incomplete or slightly uncertain. This tool returns a small, filtered list and should "
-                "be preferred over get_products for any kind of lookup by reference."
+                "be preferred over get_products for any kind of lookup by reference. Optional category_id "
+                "restricts the search to a product category/tag (native upstream 'category' filter, ANDed with "
+                "the reference condition)."
             ),
             inputSchema={
                 "type": "object",
@@ -1134,8 +1165,12 @@ def _all_tools():
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of results",
+                        "description": "Maximum number of results, 1-200",
                         "default": 20,
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Optional category (tag) ID — native upstream 'category' filter on GET /products; see get_categories",
                     },
                 },
                 "required": ["ref_prefix"],
@@ -1147,7 +1182,9 @@ def _all_tools():
             description=(
                 "Search customers/third parties by name or alias. Use this whenever you need to find a customer "
                 "from a name in text instead of loading a full list. Pay attention to legal suffixes and exact matches "
-                "(e.g. 'GmbH' vs 'OG', 'Inc', etc.). Do not use get_customers for name-based search."
+                "(e.g. 'GmbH' vs 'OG', 'Inc', etc.). Do not use get_customers for name-based search. Optional "
+                "category_id restricts the search to a category/tag (native upstream 'category' filter, ANDed "
+                "with the name condition)."
             ),
             inputSchema={
                 "type": "object",
@@ -1158,8 +1195,12 @@ def _all_tools():
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of results",
+                        "description": "Maximum number of results, 1-200",
                         "default": 20,
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Optional category (tag) ID — native upstream 'category' filter on GET /thirdparties; see get_categories",
                     },
                 },
                 "required": ["query"],
@@ -1174,7 +1215,9 @@ def _all_tools():
                 'deduplication before creating a record: {"siren": "123456789"} or {"siret": '
                 '"12345678900012"} match exactly on idprof1/idprof2. Use kind to restrict the classification: '
                 "'customer', 'supplier' or 'any' (default). Apostrophes in the query are matched "
-                'via a single-character wildcard, so "O\'BRIEN" matches "O\'BRIEN".'
+                'via a single-character wildcard, so "O\'BRIEN" matches "O\'BRIEN". Optional category_id '
+                "restricts the search to a category/tag (native upstream 'category' filter, ANDed with the "
+                "other conditions)."
             ),
             inputSchema={
                 "type": "object",
@@ -1199,8 +1242,12 @@ def _all_tools():
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of results",
+                        "description": "Maximum number of results, 1-200",
                         "default": 20,
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Optional category (tag) ID — native upstream 'category' filter on GET /thirdparties, ANDed with the other conditions; see get_categories",
                     },
                 },
                 "additionalProperties": False,
@@ -1210,7 +1257,9 @@ def _all_tools():
             name="search_products_by_label",
             description=(
                 "Search products by label/description text. Use this when you only know the human-readable product "
-                "name or part of it. Prefer this over get_products for any label-based lookup to keep result sets small."
+                "name or part of it. Prefer this over get_products for any label-based lookup to keep result sets small. "
+                "Optional category_id restricts the search to a product category/tag (native upstream 'category' "
+                "filter, ANDed with the label condition)."
             ),
             inputSchema={
                 "type": "object",
@@ -1221,8 +1270,12 @@ def _all_tools():
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of results",
+                        "description": "Maximum number of results, 1-200",
                         "default": 20,
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Optional category (tag) ID — native upstream 'category' filter on GET /products; see get_categories",
                     },
                 },
                 "required": ["label_search"],
@@ -1404,10 +1457,16 @@ def _all_tools():
             name="get_customers",
             description=(
                 "Get a paginated list of customers/third parties from Dolibarr with server-side filters. "
-                'All parameters are optional; example: {"client": 0, "idprof2_empty": true, "sort_by": "id", '
-                '"fields": ["id", "name", "idprof2"]} lists type-0 records still missing their SIRET, smallest id '
-                "first, returning only id/name/idprof2. 'client' is the thirdparty type: 0=Other, 1=Customer, "
-                "2=Prospect, 3=Customer+Prospect. 'idprof2_empty' keeps rows whose SIRET (idprof2) is empty. "
+                "All parameters are optional (defaults: limit=100, page=1, mode=0); page until a short page "
+                'or [] means no more rows. Example: {"client": 0, "idprof2_empty": true, "sort_by": "id", '
+                '"fields": ["id", "name", "idprof2"]} lists type-0 records still missing their SIRET, '
+                "smallest id first, returning only id/name/idprof2. 'client' is the thirdparty type: 0=Other, "
+                "1=Customer, 2=Prospect, 3=Customer+Prospect. 'idprof2_empty' keeps rows whose SIRET (idprof2) "
+                "is empty. Use category_id when the user asks for customers/third parties of a category or tag "
+                "(resolve the tag label with get_categories): it maps to the upstream 'category' parameter. "
+                "'mode' qualifies the list: 0=pure category membership in either thirdparty category table "
+                "(default, keeps existing calls' meaning), 1=current customers only, 4=current suppliers only — "
+                "category membership is NOT the same as current customer/supplier status. "
                 "DO NOT use this tool to search by name or SIREN/SIRET (use search_customers / search_thirdparties)."
             ),
             inputSchema={
@@ -1481,6 +1540,83 @@ def _all_tools():
                             "Optional list of customer IDs to re-read in ONE call (server-side filter on t.rowid). "
                             'Example: {"ids": [12, 13, 42]} — use this instead of one get_customer_by_id per record.'
                         ),
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": (
+                            "Optional category (tag) ID — native upstream 'category' filter on GET /thirdparties; "
+                            "see get_categories to resolve a tag label. Combines with the other filters (AND)."
+                        ),
+                    },
+                    "mode": {
+                        "type": "integer",
+                        "enum": [0, 1, 4],
+                        "description": (
+                            "Thirdparty list mode (default: 0): 0=pure category membership matching either "
+                            "thirdparty category table, 1=current customers (t.client IN 1,3), 4=current suppliers "
+                            "(t.fournisseur=1). Category membership is not current customer/supplier status."
+                        ),
+                        "default": 0,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_suppliers",
+            description=(
+                "Get a paginated list of suppliers from Dolibarr (GET /thirdparties with mode=4 FIXED: current "
+                "suppliers only, t.fournisseur=1). All parameters are optional (defaults: limit=100, page=1); "
+                "page until a short page or [] means no more rows. Use category_id when the user asks for "
+                "suppliers of a category or tag (resolve the tag label with get_categories): with mode=4 the "
+                "category is matched in the supplier category table only — category membership is not the same "
+                'as current supplier status. Example: {"category_id": 7, "limit": 50}.'
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of suppliers to return, 1-200 (default: 100)",
+                        "default": 100,
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Page number, starting at 1 (default: 1)",
+                        "default": 1,
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Optional category (tag) ID — native upstream 'category' filter; see get_categories",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_members",
+            description=(
+                "Get a paginated list of members (adherents) from Dolibarr (GET /members). All parameters are "
+                "optional (defaults: limit=100, page=1); page until a short page or [] means no more rows. Use "
+                "category_id when the user asks for members of a category or tag (resolve the tag label with "
+                'get_categories type=\'member\'). Example: {"category_id": 3, "limit": 50}.'
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of members to return, 1-200 (default: 100)",
+                        "default": 100,
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Page number, starting at 1 (default: 1)",
+                        "default": 1,
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Optional category (tag) ID — native upstream 'category' filter on GET /members; see get_categories",
                     },
                 },
                 "additionalProperties": False,
@@ -1682,7 +1818,10 @@ def _all_tools():
             name="get_categories",
             description=(
                 "List category tags (Dolibarr 'categories'), e.g. to find the id of a status tag such as "
-                "'closed in Sirene' before applying it with set_thirdparty_category. Parameters: type selects the "
+                "'closed in Sirene' before applying it with set_thirdparty_category, or to resolve a tag label "
+                "to the category_id accepted by the category-aware list tools (get_customers, get_suppliers, "
+                "get_members, get_products, get_contacts, get_projects, get_thirdparties_by_category). "
+                "Parameters: type selects the "
                 "object family; the default 'thirdparty' queries both the 'customer' and 'supplier' tag families "
                 "(Dolibarr rejects the literal 'thirdparty'), while an explicit 'customer' or 'supplier' queries a "
                 "single family; query optionally filters labels locally "
@@ -1715,9 +1854,13 @@ def _all_tools():
         Tool(
             name="get_thirdparties_by_category",
             description=(
-                "List any third party linked to a category/tag, including customers, prospects, suppliers, "
-                "and other third parties. Resolves the category's object type automatically. "
-                'Example: {"category_id": 7}.'
+                "List ONE page of third parties linked to a category/tag (customers, prospects, suppliers, "
+                "and other third parties) via the native 'category' filter on GET /thirdparties. Required: "
+                "category_id (see get_categories). Optional: limit (default 100, 1-200), page (default 1), "
+                "mode (default 0: pure category membership in either thirdparty category table; 1=current "
+                "customers, 4=current suppliers — membership is not current status). Page until a short page "
+                "or []: this tool returns ONE page, not all rows. "
+                'Example: {"category_id": 7, "limit": 50, "page": 2}.'
             ),
             inputSchema={
                 "type": "object",
@@ -1726,8 +1869,56 @@ def _all_tools():
                         "type": "integer",
                         "description": "Category (tag) ID — see get_categories",
                     },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of third parties to return, 1-200 (default: 100)",
+                        "default": 100,
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Page number, starting at 1 (default: 1)",
+                        "default": 1,
+                    },
+                    "mode": {
+                        "type": "integer",
+                        "enum": [0, 1, 4],
+                        "description": (
+                            "List mode (default: 0): 0=pure category membership (either category table), "
+                            "1=current customers, 4=current suppliers"
+                        ),
+                        "default": 0,
+                    },
                 },
                 "required": ["category_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="category_has_objects",
+            description=(
+                "Existence check only: return true/false for 'does this category/tag link at least one object "
+                "of the given type'. Required: category_id (see get_categories) and type (Dolibarr object type "
+                "string: 'customer', 'supplier', 'product', 'contact', 'project', 'member' or 'ticket' — "
+                "thirdparty tags are the 'customer'/'supplier' families). Wraps GET /categories/{id}/objects "
+                "with onlyids=1 and returns a BOOLEAN, never the objects or ID list. WARNING: Dolibarr still "
+                "transfers every matching ID (the upstream method exposes no limit/offset) — prefer the "
+                "related list tool with category_id, limit=1, page=1 when only existence matters. "
+                'Example: {"category_id": 7, "type": "product"}.'
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Category (tag) ID — see get_categories",
+                    },
+                    "type": {
+                        "type": "string",
+                        "enum": ["customer", "supplier", "product", "contact", "project", "member", "ticket"],
+                        "description": "Dolibarr object type string (thirdparty tags: 'customer' or 'supplier')",
+                    },
+                },
+                "required": ["category_id", "type"],
                 "additionalProperties": False,
             },
         ),
@@ -1739,7 +1930,7 @@ def _all_tools():
                 "files. Example: "
                 '{"customer_id": 42, "category_id": 7, "action": "add"}. action=\'add\' links the tag, '
                 "'remove' unlinks it (default: add). Use get_categories to resolve a tag label to its category_id. "
-                "Use get_thirdparties_by_category to list all third parties carrying a tag."
+                "Use get_thirdparties_by_category to list the third parties carrying a tag (one page at a time)."
             ),
             inputSchema={
                 "type": "object",
@@ -1767,18 +1958,31 @@ def _all_tools():
         Tool(
             name="get_products",
             description=(
-                "Get an unfiltered list of products from Dolibarr. "
-                "Intended for debugging or bulk inspection only. DO NOT use this tool to search by reference or label "
-                "(use search_products_by_ref or search_products_by_label instead)."
+                "Get a paginated list of products from Dolibarr. All parameters are optional (defaults: "
+                "limit=100, page=1); page until a short page or [] means no more rows. Use category_id when "
+                "the user asks for products of a category or tag (resolve the tag label with get_categories "
+                'type=\'product\'). Example: {"category_id": 5, "limit": 50}. '
+                "Intended for debugging, bulk inspection or category-filtered listing only. DO NOT use this "
+                "tool to search by reference or label (use search_products_by_ref or search_products_by_label "
+                "instead)."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of products to return (default: 100)",
+                        "description": "Maximum number of products to return, 1-200 (default: 100)",
                         "default": 100,
-                    }
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Page number, starting at 1 (default: 1)",
+                        "default": 1,
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Optional category (tag) ID — native upstream 'category' filter on GET /products; see get_categories",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -3716,18 +3920,37 @@ def _all_tools():
         Tool(
             name="get_contacts",
             description=(
-                "Get a paginated list of contacts from Dolibarr. "
-                "Use this only if you need a generic list of contacts. "
-                "Do not treat this as a name search; if you need search-by-name, a dedicated search tool should be used."
+                "Get a paginated list of contacts from Dolibarr. All parameters are optional (defaults: "
+                "limit=100, page=1); page until a short page or [] means no more rows. Use category_id when "
+                "the user asks for contacts of a category or tag (contact tags only — they do NOT inherit "
+                "the parent thirdparty's categories; see get_docs topic 'category_filters' for the two-step "
+                "parent-category recipe and its limits), or thirdparty_ids to list the contacts of given "
+                'third parties. Example: {"thirdparty_ids": [42], "limit": 50}. '
+                "Do not treat this as a name search; if you need search-by-name, a dedicated search tool "
+                "should be used."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of contacts to return (default: 100)",
+                        "description": "Maximum number of contacts to return, 1-200 (default: 100)",
                         "default": 100,
-                    }
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Page number, starting at 1 (default: 1)",
+                        "default": 1,
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Optional contact category (tag) ID — native upstream 'category' filter on GET /contacts; see get_categories type='contact'",
+                    },
+                    "thirdparty_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Optional list of third party IDs whose contacts to list (upstream 'thirdparty_ids' parameter)",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -3818,8 +4041,12 @@ def _all_tools():
         Tool(
             name="get_projects",
             description=(
-                "Get a paginated list of projects from Dolibarr, optionally filtered by status or by "
-                "project number (ref prefix). "
+                "Get a paginated list of projects from Dolibarr, optionally filtered by status, by project "
+                "number (ref prefix) or by category/tag. All parameters are optional (defaults: limit=100, "
+                "page=1); page until a short page or [] means no more rows. Use category_id when the user "
+                "asks for projects of a category or tag (resolve the tag label with get_categories "
+                "type='project'); it combines with the status/ref conditions (AND). "
+                'Example: {"category_id": 4, "status": 1}. '
                 "Use this for overviews or when you need to iterate through project pages. "
                 "Do not use this to search for a project by name (use search_projects instead)."
             ),
@@ -3828,7 +4055,7 @@ def _all_tools():
                 "properties": {
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of projects to return (default: 100)",
+                        "description": "Maximum number of projects to return, 1-200 (default: 100)",
                         "default": 100,
                     },
                     "page": {
@@ -3844,6 +4071,10 @@ def _all_tools():
                     "ref": {
                         "type": "string",
                         "description": "Filter on the project number by prefix (e.g. 'PJ26' matches 'PJ2601-0001')",
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Optional category (tag) ID — native upstream 'category' filter on GET /projects; see get_categories",
                     },
                 },
                 "additionalProperties": False,
@@ -3872,7 +4103,9 @@ def _all_tools():
             name="search_projects",
             description=(
                 "Search projects by reference or title. Use this when you have a partial or full project ref/title "
-                "and need to find matching projects without loading full project lists."
+                "and need to find matching projects without loading full project lists. Optional category_id "
+                "restricts the search to a project category/tag (native upstream 'category' filter, ANDed with "
+                "the ref/title condition)."
             ),
             inputSchema={
                 "type": "object",
@@ -3883,8 +4116,12 @@ def _all_tools():
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of results",
+                        "description": "Maximum number of results, 1-200",
                         "default": 20,
+                    },
+                    "category_id": {
+                        "type": "integer",
+                        "description": "Optional category (tag) ID — native upstream 'category' filter on GET /projects; see get_categories",
                     },
                 },
                 "required": ["query"],
@@ -4356,6 +4593,8 @@ def _all_tools():
                 "(closed and cancelled tickets are excluded). Optionally filter by a specific status. "
                 "Status codes: 0=unread, 1=read, 3=assigned, 4=in progress, 5=waiting for customer, "
                 "7=waiting for helpdesk, 8=closed, 9=cancelled. "
+                "There is NO category/tag filter on tickets (the endpoint has no category argument — see "
+                "get_docs topic 'category_filters' for the limitation and alternatives). "
                 "Do not use this to look up a single ticket by reference (use get_ticket_by_ref) "
                 "or to search by subject/reference (use search_tickets)."
             ),
@@ -4979,13 +5218,13 @@ async def handle_call_tool(name: str, arguments: dict):
                     if version is None:
                         version = status.get("dolibarr_version")
                 topic = arguments.get("topic", "overview")
-                if topic not in ("overview", "documents", "recurring_templates", "conventions"):
+                if topic not in ("overview", "documents", "recurring_templates", "conventions", "category_filters"):
                     topic = "overview"
                 result = {
                     "dolibarr_version": version,
                     "server_version": __version__,
                     "topic": topic,
-                    "available_topics": ["overview", "documents", "recurring_templates", "conventions"],
+                    "available_topics": ["overview", "documents", "recurring_templates", "conventions", "category_filters"],
                     **_SERVER_DOCS,
                 }
                 if topic != "overview":
@@ -5003,13 +5242,17 @@ async def handle_call_tool(name: str, arguments: dict):
                 ref_prefix = _escape_sqlfilter(arguments["ref_prefix"])
                 limit = arguments.get("limit", 20)
                 sqlfilters = f"(t.ref:like:'{ref_prefix}%')"
-                result = await client.search_products(sqlfilters=sqlfilters, limit=limit)
+                result = await client.search_products(
+                    sqlfilters=sqlfilters, limit=limit, category_id=arguments.get("category_id")
+                )
 
             elif name == "search_customers":
                 query = _escape_sqlfilter(arguments["query"])
                 limit = arguments.get("limit", 20)
                 sqlfilters = f"((t.nom:like:'%{query}%') OR (t.name_alias:like:'%{query}%'))"
-                result = await client.search_customers(sqlfilters=sqlfilters, limit=limit)
+                result = await client.search_customers(
+                    sqlfilters=sqlfilters, limit=limit, category_id=arguments.get("category_id")
+                )
 
             elif name == "search_invoice_lines":
                 result = await client.search_invoice_lines(
@@ -5043,13 +5286,17 @@ async def handle_call_tool(name: str, arguments: dict):
                     sqlfilters += " AND (t.client:!=:0)"
                 elif kind == "supplier":
                     sqlfilters += " AND (t.fournisseur:=:1)"
-                result = await client.search_thirdparties(sqlfilters=sqlfilters, limit=limit)
+                result = await client.search_thirdparties(
+                    sqlfilters=sqlfilters, limit=limit, category_id=arguments.get("category_id")
+                )
 
             elif name == "search_products_by_label":
                 label_search = _escape_sqlfilter(arguments["label_search"])
                 limit = arguments.get("limit", 20)
                 sqlfilters = f"(t.label:like:'%{label_search}%')"
-                result = await client.search_products(sqlfilters=sqlfilters, limit=limit)
+                result = await client.search_products(
+                    sqlfilters=sqlfilters, limit=limit, category_id=arguments.get("category_id")
+                )
 
             elif name == "resolve_product_ref":
                 ref = arguments["ref"]
@@ -5114,6 +5361,8 @@ async def handle_call_tool(name: str, arguments: dict):
                     fields=arguments.get("fields"),
                     town_contains=arguments.get("town_contains"),
                     ids=arguments.get("ids"),
+                    category_id=arguments.get("category_id"),
+                    mode=arguments.get("mode", 0),
                 )
 
             elif name == "get_customer_by_id":
@@ -5143,7 +5392,29 @@ async def handle_call_tool(name: str, arguments: dict):
                 result = categories
 
             elif name == "get_thirdparties_by_category":
-                result = await client.get_thirdparties_by_category(arguments["category_id"])
+                result = await client.get_thirdparties_by_category(
+                    arguments["category_id"],
+                    limit=arguments.get("limit", 100),
+                    page=arguments.get("page", 1),
+                    mode=arguments.get("mode", 0),
+                )
+
+            elif name == "category_has_objects":
+                result = await client.category_has_objects(arguments["category_id"], arguments["type"])
+
+            elif name == "get_suppliers":
+                result = await client.get_suppliers(
+                    limit=arguments.get("limit", 100),
+                    page=arguments.get("page", 1),
+                    category_id=arguments.get("category_id"),
+                )
+
+            elif name == "get_members":
+                result = await client.get_members(
+                    limit=arguments.get("limit", 100),
+                    page=arguments.get("page", 1),
+                    category_id=arguments.get("category_id"),
+                )
 
             elif name == "set_thirdparty_category":
                 action = arguments.get("action", "add")
@@ -5153,7 +5424,11 @@ async def handle_call_tool(name: str, arguments: dict):
 
             # Product Management
             elif name == "get_products":
-                result = await client.get_products(limit=arguments.get("limit", 100))
+                result = await client.get_products(
+                    limit=arguments.get("limit", 100),
+                    page=arguments.get("page", 1),
+                    category_id=arguments.get("category_id"),
+                )
 
             elif name == "get_product_by_id":
                 result = await client.get_product_by_id(arguments["product_id"])
@@ -5619,7 +5894,12 @@ async def handle_call_tool(name: str, arguments: dict):
 
             # Contact Management
             elif name == "get_contacts":
-                result = await client.get_contacts(limit=arguments.get("limit", 100))
+                result = await client.get_contacts(
+                    limit=arguments.get("limit", 100),
+                    page=arguments.get("page", 1),
+                    category_id=arguments.get("category_id"),
+                    thirdparty_ids=arguments.get("thirdparty_ids"),
+                )
 
             elif name == "get_contact_by_id":
                 result = await client.get_contact_by_id(arguments["contact_id"])
@@ -5641,6 +5921,7 @@ async def handle_call_tool(name: str, arguments: dict):
                     page=arguments.get("page", 1),
                     status=arguments.get("status"),
                     ref=arguments.get("ref"),
+                    category_id=arguments.get("category_id"),
                 )
 
             elif name == "get_project_by_id":
@@ -5650,7 +5931,9 @@ async def handle_call_tool(name: str, arguments: dict):
                 query = _escape_sqlfilter(arguments["query"])
                 limit = arguments.get("limit", 20)
                 sqlfilters = f"((t.ref:like:'%{query}%') OR (t.title:like:'%{query}%'))"
-                result = await client.search_projects(sqlfilters=sqlfilters, limit=limit)
+                result = await client.search_projects(
+                    sqlfilters=sqlfilters, limit=limit, category_id=arguments.get("category_id")
+                )
 
             elif name == "create_project":
                 result = await client.create_project(**arguments)

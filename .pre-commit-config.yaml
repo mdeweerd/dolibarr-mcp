@@ -63,7 +63,7 @@ repos:
         args:
           # - --builtin=clear,rare,informal,usage,code,names,en-GB_to_en-US
           - --builtin=clear,rare,informal,usage,code,names
-          - --ignore-words-list=master,stdio,thirdparty,uis,reday,valide,remplaces,verifie,sur,classe,methode,copie
+          - --ignore-words-list=master,stdio,thirdparty,uis,reday,valide,remplaces,verifie,sur,classe,methode,copie,categorie
           - --skip="./.*"
           - --quiet-level=2
   - repo: https://github.com/asottile/pyupgrade

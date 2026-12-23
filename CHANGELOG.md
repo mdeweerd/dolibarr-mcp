@@ -8,15 +8,49 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ### Changed
 
-- `get_thirdparties_by_category` now requests `categories/{id}/objects` with `onlyids=1` (bare ids) and
-  fetches each third party via `GET /thirdparties/{id}`: `onlyids=0` is deprecated upstream (Dolibarr
-  logs a warning and hydrates full objects server-side, with out-of-memory risk). Stale category links
-  (e.g. third party moved from supplier to customer) are skipped.
+- BREAKING (FR-15.3): `get_thirdparties_by_category` is refactored to `GET /thirdparties` with the native
+  `category`/`mode`/`limit`/`page` parameters and returns ONE page instead of all rows — callers that
+  relied on receiving every row must now page until a short page or `[]`. The per-ID fetch loop over
+  `categories/{id}/objects` (and the `onlyids=1` workaround it carried) is removed; the tool keeps its
+  name and `category_id` argument and gains optional `limit` (default 100), `page` (default 1) and `mode`
+  (default 0 = pure category membership in either thirdparty category table, which keeps the old
+  resolved-type meaning; 1 = current customers, 4 = current suppliers).
+- BREAKING (FR-15.4): `limit=0` is now rejected on every new or changed category-aware list path
+  (`get_members`, `get_suppliers`, `get_customers`, `get_products`, `get_contacts`, `get_projects`,
+  `get_thirdparties_by_category` and the search variants `search_customers`, `search_thirdparties`,
+  `search_products_by_ref`, `search_products_by_label`, `search_projects`) — validation enforces
+  `1 <= limit <= 200` and `page >= 1` with a clear `ValueError`. Upstream reads `limit=0` as "no LIMIT
+  clause", so it was an unbounded read.
+- (FR-15.9) one shared escaping helper for `sqlfilters` values now lives in `dolibarr_client`
+  (`escape_sqlfilter_value`) and the server imports it — single implementation, unchanged behavior:
+  apostrophes (straight/typographic) and parentheses become the LIKE wildcard `_`; `%` and `_` remain
+  wildcards (no literal preservation is claimed).
 - BREAKING: `dolibarr_raw_api` is no longer exposed by default. Clients that relied on the raw
   passthrough tool must now set `MCP_ENABLE_RAW_API=true` to list and call it (it is also hidden in
   `MCP_READ_ONLY` mode).
 
 ### Added
+
+- Native category filters and bounded pagination on category-to-object read paths (FR-15): the MCP
+  argument `category_id` maps to the upstream `category` request parameter on the list endpoints that
+  natively support it. New tools: `get_members(limit=100, page=1, category_id=None)` (`GET /members`),
+  `get_suppliers(limit=100, page=1, category_id=None)` (`GET /thirdparties` with `mode=4` fixed) and
+  `category_has_objects(category_id, type)` (existence-only boolean wrapper around
+  `GET /categories/{id}/objects` with `onlyids=1`; its description warns that Dolibarr still transfers
+  every matching ID — prefer the related list tool with `category_id`, `limit=1`, `page=1`). Extended
+  tools: `get_customers` gains `category_id` and `mode` (default 0, so existing calls keep their meaning;
+  1 = current customers, 4 = current suppliers — category membership is not current status),
+  `get_products` gains `page` and `category_id`, `get_contacts` gains `page`, `category_id` and
+  `thirdparty_ids`, `get_projects` gains `category_id`. The same `category_id` argument applies to the
+  search variants sharing those endpoints: `search_customers` / `search_thirdparties` (`/thirdparties`),
+  `search_products_by_ref` / `search_products_by_label` (`/products`) and `search_projects`
+  (`/projects`), ANDed with their search conditions. `get_tickets` gets NO native `category_id` (the
+  endpoint has no category argument). Empty filtered lists (upstream 404) answer `[]` on these paths.
+  Deliberately NOT implemented: contacts `parent_category_id` (contact categories use `categorie_contact`
+  and do not inherit parent thirdparty categories) and ticket `category_id` — the two-step recipes and
+  their limits are documented in the new `get_docs` topic `category_filters` (routing table, mode
+  semantics, existence-check guidance, pagination rules, contact/ticket limitations, `sqlfilters` usage
+  rules).
 
 - API request throttling (FR-14): a module-level fair wait-queue at the `DolibarrClient._make_request`
   choke point caps concurrent Dolibarr API requests at `MCP_API_MAX_CONCURRENT` (default `50`, `0`
