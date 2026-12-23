@@ -112,3 +112,12 @@ same commit as the code.
 - `fk_soc` → `socid` fallback normalization in all summarize helpers (FR-12.3).
 - Selftests: list_unpaid_invoices dispatch + filters, vocabulary present in descriptions, socid
   fallback when only fk_soc is present. FR-12.
+
+## Phase 12 — Rights diagnostic tool (FR-13, done)
+
+- `get_user_rights`: read-only tool for diagnosing Dolibarr 403 rights errors. Omits `user_id` to
+  query `users/info` (authenticated API user) or provides a numeric `user_id` to query `users/{id}`;
+  both send `includepermissions=1` and return the Dolibarr response unchanged (FR-13.1).
+- Selftests: client endpoint choice + exact params, dispatch with omitted/explicit user_id, schema
+  (user_id optional, additionalProperties=false), read-only policy availability. FR-13.
+- Done FR-13.1: client, tool registration, dispatch, documentation and tests delivered.

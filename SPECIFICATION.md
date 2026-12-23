@@ -300,6 +300,12 @@ agent gets them from the served schema and the dispatcher.
   `get("socid", get("fk_soc"))` (the field name varies across Dolibarr responses); applied uniformly
   in `_summarize_invoice`, `_summarize_supplier_invoice` and all other summarize helpers.
 
+### FR-13 — Rights diagnostic tool
+
+- FR-13.1: `get_user_rights` — read-only tool for diagnosing Dolibarr 403 rights errors. Omits
+  `user_id` to query `users/info` (the authenticated API user) or provides a numeric `user_id` to
+  query `users/{id}`; both send `includepermissions=1` and return the Dolibarr response unchanged.
+
 ## Data model
 
 The server is stateless; it holds only:
