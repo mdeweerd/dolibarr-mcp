@@ -236,7 +236,7 @@ async def test_get_thirdparties_by_category_dispatch():
 
         await handle_call_tool("get_thirdparties_by_category", {"category_id": 7})
 
-        mock_instance.get_thirdparties_by_category.assert_called_once_with(7)
+        mock_instance.get_thirdparties_by_category.assert_called_once_with(7, limit=100, page=1, mode=0, include_total=False)
 
 
 @pytest.mark.asyncio

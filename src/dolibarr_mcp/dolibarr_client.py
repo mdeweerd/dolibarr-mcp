@@ -9,7 +9,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Tuple, Union, cast
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -32,6 +32,36 @@ class DolibarrAPIError(Exception):
 
 class DolibarrValidationError(DolibarrAPIError):
     """Raised for validation failures (client-side pre-checks or HTTP 400 from Dolibarr)."""
+
+
+# Shared escaping helper for sqlfilters values (FR-15.9): ONE implementation, used by
+# the client and imported by the server. LIKE wildcard substitution, NOT literal
+# escaping: a literal apostrophe never matches inside a quoted sqlfilters value (and
+# would close the quoted string), and Dolibarr's parser forbids parentheses inside
+# criterion values (HTTP 400 "Bad syntax of the search string"), so both are replaced
+# by the LIKE single-character wildcard ``_``. ``%`` and ``_`` already present in the
+# value REMAIN wildcards — this helper does not preserve literal search text.
+_SQLFILTER_REPLACED_CHARS = ("'", "’", "‘", "(", ")")
+
+
+def escape_sqlfilter_value(value: str) -> str:
+    """Make a user value safe inside a quoted value of Dolibarr sqlfilters.
+
+    Apostrophes (straight or typographic) and parentheses are replaced by the
+    LIKE single-character wildcard ``_``. This is wildcard substitution, not
+    literal escaping: ``%`` and ``_`` in the value keep their LIKE meaning.
+    """
+    for char in _SQLFILTER_REPLACED_CHARS:
+        value = value.replace(char, "_")
+    return value
+
+
+def _row_int(value: Any) -> int:
+    """Int-cast a row field value, defaulting to 0 for None or non-numeric values."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
 
 
 class DolibarrClient:
@@ -646,6 +676,255 @@ class DolibarrClient:
         if page and page > 1:
             params["page"] = page - 1
 
+    @staticmethod
+    def _validate_list_window(limit: int, page: int) -> None:
+        """Enforce the bounded window of the category-aware list paths (FR-15.4).
+
+        ``1 <= limit <= 200`` and ``page >= 1``; ``limit=0`` (which upstream reads
+        as "no LIMIT clause") is rejected on these paths.
+        """
+        if not 1 <= int(limit) <= 200:
+            raise ValueError(f"limit must be between 1 and 200 (got {limit!r})")
+        if int(page) < 1:
+            raise ValueError(f"page must be >= 1 (got {page!r})")
+
+    # ========================================================================
+    # FR-16: thirdparty category filtering (upstream mode=0 + category join is
+    # broken on Dolibarr 21.0.0/24.0.4/24.0.5: it cross-joins BOTH category
+    # tables, so an empty supplier table 404s and a non-empty one multiplies
+    # rows). mode=0 + category_id is therefore resolved CLIENT-SIDE as an exact
+    # membership union over both category tables; modes 1..4 stay native.
+    # ========================================================================
+
+    THIRD_PARTY_MODES = (0, 1, 2, 3, 4)
+    # Slim properties fetched when local filters/sorts need row data (FR-16 R2).
+    UNION_SLIM_PROPERTIES = "id,name,client,town"
+    # Max IDs per upstream rowid-chain fetch (matches the 1..200 limit window).
+    UNION_CHUNK_SIZE = 200
+
+    @staticmethod
+    def _validate_mode(mode: Any) -> int:
+        """Validate a thirdparty list ``mode`` (FR-16 R5): an int in 0..4."""
+        try:
+            value = int(mode)
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid mode: {mode!r} (expected an int in 0..4)") from None
+        if (isinstance(mode, float) and mode != value) or value not in DolibarrClient.THIRD_PARTY_MODES:
+            raise ValueError(f"Invalid mode: {mode!r} (expected an int in 0..4)")
+        return value
+
+    async def _get_category_member_ids(self, category_id: int) -> List[int]:
+        """Read the exact member IDs of a category from BOTH thirdparty category tables.
+
+        RAW GETs (NOT ``_get_list``): a 404 (unknown category) must propagate as
+        ``DolibarrAPIError``, never become []. Union + dedupe, sorted numerically
+        (default sort: rowid ascending). WARNING: upstream transfers every
+        matching ID — ``onlyids=1`` exposes no limit/offset.
+        """
+        member_ids: set[int] = set()
+        for obj_type in ("customer", "supplier"):
+            result = await self.request(
+                "GET",
+                f"categories/{int(category_id)}/objects",
+                params={"type": obj_type, "onlyids": 1},
+            )
+            if not isinstance(result, list):
+                continue
+            for item in result:
+                raw = item.get("id") if isinstance(item, dict) else item  # tolerate servers ignoring onlyids
+                try:
+                    member_ids.add(int(raw))
+                except (TypeError, ValueError):
+                    continue
+        return sorted(member_ids)
+
+    @staticmethod
+    def _rowid_chain(ids: List[int], extra_sqlfilters: Optional[str] = None) -> str:
+        """Build the rowid OR-chain sqlfilters, optionally ANDed with extra conditions.
+
+        Same pattern as the existing ``ids`` param of ``get_customers``:
+        ``"((t.rowid:=:i) OR (t.rowid:=:j))"``; with ``extra_sqlfilters``:
+        ``"((t.rowid:=:...)) AND (<extra>)"`` (FR-16 R6).
+        """
+        chain = "(" + " OR ".join(f"(t.rowid:=:{int(i)})" for i in ids) + ")"
+        if extra_sqlfilters:
+            return f"{chain} AND ({extra_sqlfilters})"
+        return chain
+
+    async def _fetch_thirdparties_by_ids(
+        self, ids: List[int], extra_sqlfilters: Optional[str] = None, properties: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Fetch rows for exact rowids with ONE ``GET /thirdparties`` call (FR-16 R2).
+
+        ``limit=len(ids)``, ``page=0``, ``sortfield=t.rowid``, ``sortorder=ASC``.
+        ``_get_list`` is used (404→[] acceptable: rows may vanish between reads).
+        """
+        if not ids:
+            return []
+        params: Dict[str, Any] = {
+            "sqlfilters": self._rowid_chain(ids, extra_sqlfilters),
+            "limit": len(ids),
+            "page": 0,
+            "sortfield": "t.rowid",
+            "sortorder": "ASC",
+        }
+        if properties:
+            params["properties"] = properties
+        return await self._get_list("thirdparties", params)
+
+    @staticmethod
+    def _reorder_rows(rows: List[Dict[str, Any]], ids: List[int]) -> List[Dict[str, Any]]:
+        """Reorder fetched rows to match the requested ID order (rows may vanish)."""
+        by_id: Dict[int, Dict[str, Any]] = {}
+        for row in rows:
+            raw = row.get("id") if isinstance(row, dict) else None
+            if raw is None:
+                continue
+            try:
+                by_id[int(raw)] = row
+            except (TypeError, ValueError):
+                continue
+        return [by_id[i] for i in ids if i in by_id]
+
+    async def _get_thirdparties_category_union(
+        self,
+        category_id: int,
+        limit: int,
+        page: int,
+        extra_sqlfilters: Optional[str] = None,
+        client: Optional[int] = None,
+        town_contains: Optional[str] = None,
+        ids: Optional[List[int]] = None,
+        sort_by: Optional[str] = None,
+        sort_order: Optional[str] = None,
+        fields: Optional[List[str]] = None,
+        include_total: bool = False,
+    ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+        """Exact category membership union over BOTH thirdparty category tables (FR-16 R2).
+
+        Replaces the broken upstream mode=0+category join: member IDs are read
+        from ``categories/{id}/objects`` (customer + supplier, ``onlyids=1``, raw
+        GETs — an unknown category 404 propagates), unioned, deduped and sorted
+        by rowid; the MCP ``page`` slices that ID list and the page's rows are
+        fetched with ONE rowid-chain ``GET /thirdparties`` call, then reordered
+        locally. ``extra_sqlfilters`` is ANDed into every upstream row fetch
+        (search variants, R6) and also forces the slim full scan, so the page
+        slice is taken from the FILTERED rows (otherwise matches beyond the
+        first ``limit`` member IDs would be missed). Local filters apply BEFORE
+        slicing: ``client`` (exact match on row ``client``), ``town_contains``
+        (case-insensitive substring on ``town``) and ``ids`` (ID-set intersect,
+        no fetch) — these need row data, so ALL member rows are slim-fetched in
+        chunks of ``UNION_CHUNK_SIZE`` IDs (``properties=id,name,client,town``),
+        like the ``sort_by=name|client`` local sort (stable, tie-break by id;
+        ``sort_order=desc`` reverses). ``include_total`` returns
+        ``{"total", "page", "limit", "items"}`` with ``total`` = candidate count
+        after the local filters; ``town_contains`` + ``include_total`` is
+        refused (total unknown without a full scan).
+        """
+        if town_contains is not None and include_total:
+            raise ValueError("town_contains cannot be combined with include_total: the total is unknown without a full scan")
+        member_ids = await self._get_category_member_ids(category_id)
+        if ids is not None:
+            keep = {int(i) for i in ids}
+            member_ids = [i for i in member_ids if i in keep]
+
+        needs_rows = (
+            client is not None or town_contains is not None or sort_by in ("name", "client") or extra_sqlfilters is not None
+        )
+        slice_start = (page - 1) * limit
+        slice_stop = slice_start + limit
+        if needs_rows:
+            rows: List[Dict[str, Any]] = []
+            for chunk_start in range(0, len(member_ids), self.UNION_CHUNK_SIZE):
+                chunk_stop = chunk_start + self.UNION_CHUNK_SIZE
+                chunk = member_ids[chunk_start:chunk_stop]
+                rows.extend(await self._fetch_thirdparties_by_ids(chunk, extra_sqlfilters, properties=self.UNION_SLIM_PROPERTIES))
+            if client is not None:
+                rows = [row for row in rows if _row_int(row.get("client")) == int(client)]
+            if town_contains is not None:
+                needle = town_contains.lower()
+                rows = [row for row in rows if needle in str(row.get("town", "")).lower()]
+            if sort_by == "name":
+                rows.sort(key=lambda row: (str(row.get("name") or "").lower(), _row_int(row.get("id"))))
+            elif sort_by == "client":
+                rows.sort(key=lambda row: (_row_int(row.get("client")), _row_int(row.get("id"))))
+            else:
+                rows.sort(key=lambda row: _row_int(row.get("id")))
+            if sort_order == "desc":
+                rows.reverse()
+            total = len(rows)
+            page_ids = [_row_int(row.get("id")) for row in rows[slice_start:slice_stop]]
+        else:
+            total = len(member_ids)
+            ordered = list(member_ids)
+            if sort_order == "desc":
+                ordered.reverse()
+            page_ids = ordered[slice_start:slice_stop]
+
+        items = self._reorder_rows(await self._fetch_thirdparties_by_ids(page_ids, extra_sqlfilters), page_ids)
+        if fields:
+            items = [{key: row[key] for key in fields if key in row} for row in items]
+        if include_total:
+            return {"total": total, "page": int(page), "limit": int(limit), "items": items}
+        return items
+
+    async def _assert_category_exists(self, category_id: int) -> None:
+        """R3 existence guard: raise a clear error when a category ID is unknown.
+
+        ``/thirdparties`` answers 404 both for an unknown category and for an
+        empty result, so an empty native category read is disambiguated with a
+        raw ``GET /categories/{id}`` (404 → clear "unknown category" error).
+        """
+        try:
+            await self.request("GET", f"categories/{int(category_id)}")
+        except DolibarrAPIError as exc:
+            if exc.status_code == 404:
+                raise DolibarrAPIError(
+                    f"Unknown category_id {int(category_id)}: no such category in Dolibarr", status_code=404
+                ) from exc
+            raise
+
+    async def _get_thirdparties_native(
+        self,
+        params: Dict[str, Any],
+        page: int,
+        category_id: Optional[int],
+        include_total: bool = False,
+    ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+        """Native ``GET /thirdparties`` page fetch (FR-16 R3/R4): modes 1..4 with
+        ``category``, or any mode 0..4 without ``category_id`` (no category join
+        upstream, so mode=0 is safe there). Never sends mode=0 together with
+        ``category`` (R1 — callers route that case to the union helper).
+
+        ``include_total`` adds ``pagination_data=1`` and unwraps the upstream
+        ``{"data": [...], "pagination": {...}}`` response (total from
+        ``pagination.total``). On an EMPTY result (404) with ``category_id``
+        set, the R3 existence guard disambiguates unknown category (clear
+        error) from a legitimately empty result ([]).
+        """
+        if include_total:
+            params["pagination_data"] = 1
+        self._apply_page(params, page)
+        try:
+            result = await self.request("GET", "thirdparties", params=params)
+        except DolibarrAPIError as exc:
+            if exc.status_code != 404:
+                raise
+            if category_id is not None:
+                await self._assert_category_exists(category_id)
+            if include_total:
+                return {"total": 0, "page": int(page), "limit": int(params.get("limit", 0)), "items": []}
+            return []
+        if not include_total:
+            return result if isinstance(result, list) else []
+        if isinstance(result, dict) and isinstance(result.get("data"), list):
+            pagination = result.get("pagination")
+            raw_total = pagination.get("total") if isinstance(pagination, dict) else None
+            total = int(raw_total) if raw_total is not None else len(result["data"])
+            return {"total": total, "page": int(page), "limit": int(params.get("limit", 0)), "items": result["data"]}
+        rows: List[Dict[str, Any]] = result if isinstance(result, list) else []
+        return {"total": len(rows), "page": int(page), "limit": int(params.get("limit", 0)), "items": rows}
+
     async def get_users(self, limit: int = 100, page: int = 1) -> List[Dict[str, Any]]:
         """Get list of users (``page`` starts at 1)."""
         params: Dict[str, Any] = {"limit": limit}
@@ -698,17 +977,49 @@ class DolibarrClient:
     # CUSTOMER/THIRD PARTY MANAGEMENT
     # ============================================================================
 
-    async def search_customers(self, sqlfilters: str, limit: int = 20) -> List[Dict[str, Any]]:
-        """Search customers using SQL filters."""
-        params = {"limit": limit, "sqlfilters": sqlfilters}
-        result = await self.request("GET", "thirdparties", params=params)
-        return result if isinstance(result, list) else []
+    async def search_customers(
+        self, sqlfilters: str, limit: int = 20, category_id: Optional[int] = None, mode: int = 0
+    ) -> List[Dict[str, Any]]:
+        """Search customers using SQL filters (FR-16 R6).
 
-    async def search_thirdparties(self, sqlfilters: str, limit: int = 20) -> List[Dict[str, Any]]:
-        """Search third parties (customers, suppliers, or both) using SQL filters."""
-        params = {"limit": limit, "sqlfilters": sqlfilters}
-        result = await self.request("GET", "thirdparties", params=params)
-        return result if isinstance(result, list) else []
+        ``category_id`` + ``mode`` 1..4 → native upstream ``category``+``mode``
+        (ANDed with ``sqlfilters``). ``category_id`` + ``mode=0`` → client-side
+        exact membership union (the upstream mode=0 category join is broken),
+        with ``sqlfilters`` ANDed into every upstream row fetch. Without
+        ``category_id`` the ``mode`` passes through natively (mode=0 without a
+        category is safe upstream: no join, no status filter).
+        """
+        self._validate_list_window(limit, 1)
+        mode = self._validate_mode(mode)
+        if category_id is not None and mode == 0:
+            # include_total is never set here, so the union helper returns a bare list.
+            return cast(
+                List[Dict[str, Any]],
+                await self._get_thirdparties_category_union(category_id, limit, 1, extra_sqlfilters=sqlfilters),
+            )
+        params: Dict[str, Any] = {"limit": limit, "sqlfilters": sqlfilters, "mode": mode}
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("thirdparties", params)
+
+    async def search_thirdparties(
+        self, sqlfilters: str, limit: int = 20, category_id: Optional[int] = None, mode: int = 0
+    ) -> List[Dict[str, Any]]:
+        """Search third parties (customers, suppliers, or both) using SQL filters.
+
+        Same ``category_id``/``mode`` routing as ``search_customers`` (FR-16 R6).
+        """
+        self._validate_list_window(limit, 1)
+        mode = self._validate_mode(mode)
+        if category_id is not None and mode == 0:
+            return cast(
+                List[Dict[str, Any]],
+                await self._get_thirdparties_category_union(category_id, limit, 1, extra_sqlfilters=sqlfilters),
+            )
+        params: Dict[str, Any] = {"limit": limit, "sqlfilters": sqlfilters, "mode": mode}
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("thirdparties", params)
 
     # Allowlist of thirdparty fields that ``get_customers(fields=...)`` may project.
     CUSTOMER_LIST_FIELDS = (
@@ -742,7 +1053,10 @@ class DolibarrClient:
         fields: Optional[List[str]] = None,
         town_contains: Optional[str] = None,
         ids: Optional[List[int]] = None,
-    ) -> List[Dict[str, Any]]:
+        category_id: Optional[int] = None,
+        mode: int = 0,
+        include_total: bool = False,
+    ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
         """Get list of customers/third parties (``page`` starts at 1).
 
         ``client`` optionally filters on the thirdparty type (``llx_societe.client``:
@@ -754,17 +1068,59 @@ class DolibarrClient:
         LOCALLY (case-insensitive substring) — it is the only way to find literal
         special characters ('(', '%', quotes) that SQL LIKE cannot match — and
         paginates internally until ``limit`` matches are found (``page`` ignored,
-        at most ``LOCAL_FILTER_MAX_PAGES`` upstream pages scanned). ``ids``
-        restricts the list to the given rowids in ONE call (sqlfilters on
+        at most ``LOCAL_FILTER_MAX_PAGES`` upstream pages scanned); it cannot be
+        combined with ``include_total`` (total unknown without a full scan).
+        ``ids`` restricts the list to the given rowids in ONE call (sqlfilters on
         ``t.rowid``) — re-read a known batch instead of one get_customer_by_id
-        per record.
+        per record. ``category_id`` + ``mode`` route the read (FR-16):
+
+        - ``mode=0`` + ``category_id``: client-side EXACT membership union over
+          both thirdparty category tables (the native upstream mode=0 category
+          join is broken on Dolibarr 21/24 — never sent upstream). ``client``,
+          ``town_contains`` and ``ids`` apply locally before slicing; ``sort_by``
+          name/client sorts locally; ``idprof2_empty`` is ANDed into the upstream
+          row fetches.
+        - ``mode`` 1..4 + ``category_id``: native upstream ``category``+``mode``
+          (1=current customers, 2=prospects, 3=neither — customer category table;
+          4=suppliers — supplier category table). An empty result disambiguates
+          unknown category (clear error) from a legitimately empty one.
+        - without ``category_id``: native passthrough for all modes 0..4.
+
+        ``include_total=True`` returns ``{"total", "page", "limit", "items"}``
+        instead of a bare list (native paths read the upstream ``pagination``
+        block; the union path counts the candidate IDs after local filters).
         """
+        self._validate_list_window(limit, page)
+        mode = self._validate_mode(mode)
+        if town_contains is not None and include_total:
+            raise ValueError("town_contains cannot be combined with include_total: the total is unknown without a full scan")
         if fields:
             unknown = [f for f in fields if f not in self.CUSTOMER_LIST_FIELDS]
             if unknown:
                 raise ValueError(f"Unknown fields: {unknown} (allowlist: {list(self.CUSTOMER_LIST_FIELDS)})")
+        if sort_by is not None and sort_by not in self.CUSTOMER_SORT_FIELDS:
+            raise ValueError(f"Invalid sort_by: {sort_by!r} (expected one of {sorted(self.CUSTOMER_SORT_FIELDS)})")
 
-        params: Dict[str, Any] = {"limit": limit}
+        if category_id is not None and mode == 0:
+            # FR-16 R1/R2: never send mode=0 + category upstream (broken join).
+            extra_sqlfilters = "((t.siret:is:null) OR (t.siret:=:''))" if idprof2_empty else None
+            return await self._get_thirdparties_category_union(
+                category_id,
+                limit,
+                page,
+                extra_sqlfilters=extra_sqlfilters,
+                client=client,
+                town_contains=town_contains,
+                ids=ids,
+                sort_by=sort_by,
+                sort_order=sort_order,
+                fields=fields,
+                include_total=include_total,
+            )
+
+        params: Dict[str, Any] = {"limit": limit, "mode": mode}
+        if category_id is not None:
+            params["category"] = int(category_id)
         filters = []
         if client is not None:
             filters.append(f"(t.client:=:{int(client)})")
@@ -772,6 +1128,8 @@ class DolibarrClient:
             filters.append("((t.siret:is:null) OR (t.siret:=:''))")
         if ids is not None:
             if not ids:
+                if include_total:
+                    return {"total": 0, "page": int(page), "limit": int(limit), "items": []}
                 return []
             rowids = [int(i) for i in ids]  # int() coerces: values can never inject SQL
             filters.append("(" + " OR ".join(f"(t.rowid:=:{i})" for i in rowids) + ")")
@@ -779,17 +1137,18 @@ class DolibarrClient:
         if filters:
             params["sqlfilters"] = " AND ".join(filters)
         if sort_by is not None:
-            if sort_by not in self.CUSTOMER_SORT_FIELDS:
-                raise ValueError(f"Invalid sort_by: {sort_by!r} (expected one of {sorted(self.CUSTOMER_SORT_FIELDS)})")
             params["sortfield"] = self.CUSTOMER_SORT_FIELDS[sort_by]
             params["sortorder"] = "DESC" if sort_order == "desc" else "ASC"
 
         if town_contains is None:
-            self._apply_page(params, page)
-            result = await self.request("GET", "thirdparties", params=params)
-            rows: List[Dict[str, Any]] = result if isinstance(result, list) else []
-        else:
-            rows = await self._get_customers_town_contains(params, limit, town_contains)
+            result = await self._get_thirdparties_native(params, page, category_id, include_total)
+            if fields:
+                if isinstance(result, dict):
+                    result["items"] = [{key: row[key] for key in fields if key in row} for row in result["items"]]
+                else:
+                    result = [{key: row[key] for key in fields if key in row} for row in result]
+            return result
+        rows = await self._get_customers_town_contains(params, limit, town_contains)
         if fields:
             rows = [{key: row[key] for key in fields if key in row} for row in rows]
         return rows
@@ -824,6 +1183,25 @@ class DolibarrClient:
             if len(batch) < per_page:
                 break  # last upstream page
         return matches[:limit]
+
+    async def get_suppliers(
+        self, limit: int = 100, page: int = 1, category_id: Optional[int] = None, include_total: bool = False
+    ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+        """Get list of suppliers (``page`` starts at 1).
+
+        ``GET /thirdparties`` with ``mode=4`` FIXED (current suppliers,
+        ``t.fournisseur = 1``) — native passthrough (FR-16 R7): with
+        ``category_id`` the category is matched in the supplier category table
+        (``llx_categorie_fournisseur``) only, and an empty result disambiguates
+        unknown category (clear error) from a legitimately empty one.
+        ``include_total=True`` returns ``{"total", "page", "limit", "items"}``
+        (upstream ``pagination_data`` block).
+        """
+        self._validate_list_window(limit, page)
+        params: Dict[str, Any] = {"limit": int(limit), "mode": 4}
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_thirdparties_native(params, page, category_id, include_total)
 
     async def get_customer_by_id(self, customer_id: int) -> Dict[str, Any]:
         """Get specific customer by ID."""
@@ -964,36 +1342,61 @@ class DolibarrClient:
             return "customer"
         raise ValueError(f"Category {category_id} has unsupported type {raw_type!r} (expected customer or supplier)")
 
-    async def get_thirdparties_by_category(self, category_id: int) -> List[Dict[str, Any]]:
-        """List all third parties linked to a category/tag.
+    async def get_thirdparties_by_category(
+        self, category_id: int, limit: int = 100, page: int = 1, mode: int = 0, include_total: bool = False
+    ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+        """List ONE page of third parties linked to a category/tag (FR-16).
 
-        Resolves the category's object type (customer or supplier) then GETs
-        ``categories/{category_id}/objects?type={resolved_type}&onlyids=1``.
-        ``onlyids=1`` (bare ids) is used because ``onlyids=0`` is deprecated
-        upstream (it hydrates full objects server-side, with out-of-memory risk);
-        each third party is then fetched via ``GET /thirdparties/{id}``.
+        ``mode=0`` (default): client-side EXACT membership union over both
+        thirdparty category tables — member IDs are read from
+        ``categories/{id}/objects`` (customer + supplier, ``onlyids=1``, raw
+        GETs; an unknown category 404 propagates as an error, an existing but
+        empty category answers []), unioned, deduped, sorted by rowid, sliced by
+        ``page`` and fetched with ONE rowid-chain ``GET /thirdparties`` call.
+        The native upstream mode=0+category join is broken on Dolibarr
+        21.0.0/24.0.4/24.0.5 (cross-join of both category tables) and is never
+        sent. WARNING: the two ID reads transfer every matching ID unbounded
+        (upstream exposes no limit/offset).
+
+        ``mode`` 1..4: native upstream ``category``+``mode`` passthrough
+        (1=current customers, 2=prospects, 3=neither — customer category table;
+        4=suppliers — supplier category table); an empty result disambiguates
+        unknown category (clear error) from a legitimately empty one.
+
+        ``include_total=True`` returns ``{"total", "page", "limit", "items"}``.
         """
-        resolved_type = await self._resolve_category_type(category_id)
+        self._validate_list_window(limit, page)
+        mode = self._validate_mode(mode)
+        if mode == 0:
+            return await self._get_thirdparties_category_union(category_id, limit, page, include_total=include_total)
+        params: Dict[str, Any] = {"limit": int(limit), "category": int(category_id), "mode": mode}
+        return await self._get_thirdparties_native(params, page, int(category_id), include_total)
+
+    # Object types accepted by ``GET /categories/{id}/objects`` upstream
+    # (categorie.class.php MAP_OBJ_CLASS: 'thirdparty' is NOT one of them —
+    # thirdparty tags are the 'customer'/'supplier' families).
+    CATEGORY_OBJECT_TYPES = ("customer", "supplier", "product", "contact", "project", "member", "ticket")
+
+    async def category_has_objects(self, category_id: int, type: str) -> bool:
+        """Return True when a category/tag links at least one object of ``type``.
+
+        Existence-only wrapper around ``GET /categories/{id}/objects`` with
+        ``onlyids=1``: returns a BOOLEAN, never the objects or the ID list.
+        WARNING: Dolibarr still transfers every matching ID — the upstream method
+        exposes no limit/offset, so prefer the related list tool with
+        ``category_id``, ``limit=1``, ``page=1`` when only existence matters.
+        ``type`` is the Dolibarr object type string, validated against
+        ``CATEGORY_OBJECT_TYPES``. A 404 (unknown category) propagates as
+        ``DolibarrAPIError``.
+        """
+        if type not in self.CATEGORY_OBJECT_TYPES:
+            raise ValueError(f"Invalid type: {type!r} (expected one of {list(self.CATEGORY_OBJECT_TYPES)})")
         result = await self.request(
             "GET",
             f"categories/{int(category_id)}/objects",
-            params={"type": resolved_type, "onlyids": 1},
+            params={"type": type, "onlyids": 1},
         )
-        if not isinstance(result, list):
-            return []
-
-        async def _fetch(item: Any) -> Optional[Dict[str, Any]]:
-            if isinstance(item, dict):
-                return item  # tolerate servers ignoring onlyids
-            try:
-                fetched = await self.request("GET", f"thirdparties/{int(item)}")
-            except DolibarrAPIError:
-                # Stale link (e.g. third party moved from supplier to customer): skip, like Dolibarr does.
-                return None
-            return fetched if isinstance(fetched, dict) else None
-
-        thirdparties = await asyncio.gather(*[_fetch(item) for item in result])
-        return [tp for tp in thirdparties if tp is not None]
+        return isinstance(result, list) and len(result) > 0
 
     async def set_thirdparty_category(self, customer_id: int, category_id: int, action: str = "add") -> Dict[str, Any]:
         """Link (``action='add'``) or unlink (``action='remove'``) a category tag on a third party.
@@ -1011,17 +1414,30 @@ class DolibarrClient:
     # PRODUCT MANAGEMENT
     # ============================================================================
 
-    async def search_products(self, sqlfilters: str, limit: int = 20) -> List[Dict[str, Any]]:
-        """Search products using SQL filters."""
-        params = {"limit": limit, "sqlfilters": sqlfilters}
-        result = await self.request("GET", "products", params=params)
-        return result if isinstance(result, list) else []
+    async def search_products(self, sqlfilters: str, limit: int = 20, category_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Search products using SQL filters.
 
-    async def get_products(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Get list of products."""
-        params = {"limit": limit}
-        result = await self.request("GET", "products", params=params)
-        return result if isinstance(result, list) else []
+        ``category_id`` maps to the upstream ``category`` parameter (native tag
+        filter, ANDed with ``sqlfilters`` upstream).
+        """
+        self._validate_list_window(limit, 1)
+        params: Dict[str, Any] = {"limit": limit, "sqlfilters": sqlfilters}
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("products", params)
+
+    async def get_products(self, limit: int = 100, page: int = 1, category_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Get list of products (``page`` starts at 1).
+
+        ``category_id`` maps to the upstream ``category`` parameter (native
+        product tag filter, ``llx_categorie_product``).
+        """
+        self._validate_list_window(limit, page)
+        params: Dict[str, Any] = {"limit": int(limit)}
+        self._apply_page(params, page)
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("products", params)
 
     async def get_product_by_id(self, product_id: int) -> Dict[str, Any]:
         """Get specific product by ID."""
@@ -2663,11 +3079,31 @@ class DolibarrClient:
     # CONTACT MANAGEMENT
     # ============================================================================
 
-    async def get_contacts(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Get list of contacts."""
-        params = {"limit": limit}
-        result = await self.request("GET", "contacts", params=params)
-        return result if isinstance(result, list) else []
+    async def get_contacts(
+        self,
+        limit: int = 100,
+        page: int = 1,
+        category_id: Optional[int] = None,
+        thirdparty_ids: Optional[List[int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Get list of contacts (``page`` starts at 1).
+
+        ``category_id`` maps to the upstream ``category`` parameter (native
+        contact tag filter, ``llx_categorie_contact`` — contact categories do
+        NOT inherit the parent thirdparty's categories). ``thirdparty_ids``
+        restricts the list to the given third parties (upstream
+        ``thirdparty_ids`` parameter, sent as a comma-separated list of ints).
+        """
+        self._validate_list_window(limit, page)
+        params: Dict[str, Any] = {"limit": int(limit)}
+        self._apply_page(params, page)
+        if category_id is not None:
+            params["category"] = int(category_id)
+        if thirdparty_ids is not None:
+            if not thirdparty_ids:
+                return []
+            params["thirdparty_ids"] = ",".join(str(int(i)) for i in thirdparty_ids)
+        return await self._get_list("contacts", params)
 
     async def get_contact_by_id(self, contact_id: int) -> Dict[str, Any]:
         """Get specific contact by ID."""
@@ -2708,27 +3144,44 @@ class DolibarrClient:
     # ============================================================================
 
     async def get_projects(
-        self, limit: int = 100, page: int = 1, status: Optional[int] = None, ref: Optional[str] = None
+        self,
+        limit: int = 100,
+        page: int = 1,
+        status: Optional[int] = None,
+        ref: Optional[str] = None,
+        category_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """Get list of projects (``page`` starts at 1). ``ref`` filters on the project number by prefix."""
-        params: Dict[str, Any] = {"limit": limit}
+        """Get list of projects (``page`` starts at 1). ``ref`` filters on the project number by prefix.
+
+        ``category_id`` maps to the upstream ``category`` parameter (native
+        project tag filter, ``llx_categorie_project``).
+        """
+        self._validate_list_window(limit, page)
+        params: Dict[str, Any] = {"limit": int(limit)}
         self._apply_page(params, page)
         if status is not None:
             params["status"] = status
+        if category_id is not None:
+            params["category"] = int(category_id)
         if ref:
             params["sqlfilters"] = f"(t.ref:like:'{self._escape_like_value(ref)}%')"
-        result = await self.request("GET", "projects", params=params)
-        return result if isinstance(result, list) else []
+        return await self._get_list("projects", params)
 
     async def get_project_by_id(self, project_id: int) -> Dict[str, Any]:
         """Get specific project by ID."""
         return await self.request("GET", f"projects/{project_id}")
 
-    async def search_projects(self, sqlfilters: str, limit: int = 20) -> List[Dict[str, Any]]:
-        """Search projects using SQL filters."""
-        params = {"limit": limit, "sqlfilters": sqlfilters}
-        result = await self.request("GET", "projects", params=params)
-        return result if isinstance(result, list) else []
+    async def search_projects(self, sqlfilters: str, limit: int = 20, category_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Search projects using SQL filters.
+
+        ``category_id`` maps to the upstream ``category`` parameter (native tag
+        filter, ANDed with ``sqlfilters`` upstream).
+        """
+        self._validate_list_window(limit, 1)
+        params: Dict[str, Any] = {"limit": limit, "sqlfilters": sqlfilters}
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("projects", params)
 
     async def create_project(self, data: Optional[Dict[str, Any]] = None, **kwargs) -> Dict[str, Any]:
         """Create a new project."""
@@ -3192,6 +3645,23 @@ class DolibarrClient:
             if exc.status_code == 404:
                 return {"success": {"code": 200, "message": f"File not found (already deleted): {original_file}"}}
             raise
+
+    # ============================================================================
+    # MEMBER MANAGEMENT
+    # ============================================================================
+
+    async def get_members(self, limit: int = 100, page: int = 1, category_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Get list of members (``page`` starts at 1).
+
+        ``category_id`` maps to the upstream ``category`` parameter (native
+        member tag filter, ``llx_categorie_member``).
+        """
+        self._validate_list_window(limit, page)
+        params: Dict[str, Any] = {"limit": int(limit)}
+        self._apply_page(params, page)
+        if category_id is not None:
+            params["category"] = int(category_id)
+        return await self._get_list("members", params)
 
     # ============================================================================
     # TICKET MANAGEMENT

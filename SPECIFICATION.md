@@ -264,7 +264,7 @@ agent gets them from the served schema and the dispatcher.
 ### FR-11 — `get_docs` topics
 
 - FR-11.1: `get_docs` gains an optional `topic` argument: `overview` (default) | `documents` |
-  `recurring_templates` | `conventions`.
+  `recurring_templates` | `conventions` | `category_filters` (FR-15.8).
 - FR-11.2: topic `documents` documents the `ref`/`subdir` exclusivity and the `modulepart` mapping
   (FR-10), plus the attachment naming convention.
 - FR-11.3: topic `recurring_templates` documents that `llx_facture_fourn_rec` /
@@ -336,6 +336,102 @@ never exceed a configurable share of them, and must share that share fairly betw
 - FR-14.6: scope — the direct `aiohttp` calls in `oauth.py` (JWKS fetch, userinfo, per-user API-key
   resolution) are authentication infrastructure, cached and low-volume, and do not pass through the
   queue.
+
+### FR-15 — Native category filters and bounded pagination on category-to-object read paths
+
+Additive only: no existing argument is removed or renamed. The MCP argument `category_id` maps to the
+upstream `category` request parameter on list endpoints that natively support it, and the same argument
+is applied to search variants that use the same endpoint.
+
+- FR-15.1: native category filters — new `get_members(limit=100, page=1, category_id=None)` (`GET
+  /members`); `get_customers` gains `category_id` and optional `mode` (`GET /thirdparties`); new
+  `get_suppliers(limit=100, page=1, category_id=None)` (`GET /thirdparties` with `mode=4` fixed);
+  `get_products` gains `page` and `category_id` (`GET /products`); `get_contacts` gains `page`,
+  `category_id` and `thirdparty_ids` (`GET /contacts`); `get_projects` gains `category_id` (`GET
+  /projects`). `get_tickets` gets NO native `category_id` (the endpoint has no category argument).
+- FR-15.2: `mode` semantics on thirdparty lists — `mode=1` current customers, `mode=4` current
+  suppliers, `mode=0` pure category membership matching either thirdparty category table.
+  `get_customers` defaults `mode` to `0` so existing calls keep their meaning; `get_suppliers` fixes
+  `mode=4`. Tool descriptions document the difference between category membership and current
+  customer/supplier status.
+- FR-15.3: `get_thirdparties_by_category` is refactored to `GET /thirdparties` with `category`,
+  `mode`, `limit` and `page` — it keeps its name and `category_id` argument but returns ONE page
+  instead of all rows, and the per-ID fetch loop over `categories/{id}/objects` is removed. The
+  "list all third parties" wording is removed from the category tool descriptions. BREAKING: callers
+  that relied on receiving every row must now page.
+- FR-15.4: validation `1 <= limit <= 200` and `page >= 1` on every new or changed category-aware list
+  path; one-based MCP pages are translated with `_apply_page()`; `_get_list()` is used where an empty
+  404 response must become `[]`. BREAKING: `limit=0` is now rejected on these paths.
+- FR-15.5: existence checks prefer the related list tool with `category_id`, `limit=1`, `page=1`. No
+  generic full-object retrieval tool is added. The only generic wrapper around
+  `GET /categories/{id}/objects` is the existence-only `category_has_objects(category_id, type)`,
+  which uses `onlyids=1` and returns a boolean; its description warns that Dolibarr still transfers
+  every matching ID (the upstream method exposes no limit or offset).
+- FR-15.6: contacts `parent_category_id` is NOT implemented — contact categories use
+  `categorie_contact` and do not inherit parent thirdparty categories, so a correct filter needs a
+  two-step resolve-then-query that cannot preserve global limit/page semantics with explicit caps
+  without silent truncation. The two-step recipe and its limits are documented in `get_docs` instead.
+- FR-15.7: ticket `category_id` is NOT implemented — the ticket list has no category join and the
+  filter parser forbids parentheses/subqueries in criterion values; a two-step ID-list filter would
+  leave the first ID read unbounded and hit URL length limits. `get_docs` documents the limitation
+  and the need for custom SQL or a custom endpoint.
+- FR-15.8: new `get_docs` topic `category_filters` — routing table, existence-check guidance,
+  pagination rules, contact and ticket limitations; states that further typed filters may use
+  `sqlfilters` only on endpoints that support them, that raw SQL stays out of the public tool API,
+  and that new conditions combine with existing status/search conditions.
+- FR-15.9: one shared escaping helper is used for every new `sqlfilters` value (the existing client
+  `_escape_like_value` and server `_escape_sqlfilter` are LIKE wildcard substitution, not literal
+  escaping — `%` and `_` remain wildcards; descriptions must not claim literal preservation).
+  Numeric IDs are cast to `int`. Tests cover straight and typographic apostrophes, parentheses, `%`,
+  `_` and numeric IDs.
+- FR-15.10: tool schemas, handlers, client methods, `docs/api-reference.md`, `README.md` and
+  `CHANGELOG.md` are updated; each changed tool description states required arguments, defaults, a
+  minimal example and category-related trigger words, and carries the response hint to page until a
+  short page or `[]`. Long guidance lives in `get_docs`.
+
+### FR-16 — Fix thirdparty category filtering (upstream mode-0 + category join is broken)
+
+Verified root cause (Dolibarr `api_thirdparties.class.php::index()`, identical on 21.0.0/24.0.4/24.0.5):
+sending `mode=0` (or omitting `mode`) together with `category` to `GET /thirdparties` cross-joins BOTH
+`llx_categorie_societe` and `llx_categorie_fournisseur` — an empty supplier category table yields 0 rows
+(HTTP 404), a non-empty one multiplies rows (inflated totals, duplicate IDs). FR-15's default mode=0 hit
+this bug, and `_get_list`'s 404→`[]` mapping silently converted it into "empty category".
+
+- FR-16.1: `mode=0` + `category_id` is NEVER sent upstream. It is resolved client-side in
+  `dolibarr_client.py` (shared private helper `_get_thirdparties_category_union`) as an exact membership
+  union: member IDs are read with RAW GETs (404 propagates — an unknown category is an error, never `[]`)
+  to `categories/{id}/objects?type=customer&onlyids=1` and `type=supplier&onlyids=1`, unioned, deduped and
+  sorted by rowid; the 1-based MCP `page` slices that ID list and the page rows are fetched with ONE
+  rowid-chain `GET /thirdparties` call (`sqlfilters` = `((t.rowid:=:i) OR ...)`, `limit=len(page_ids)`,
+  `page=0`, `sortfield=t.rowid`, `sortorder=ASC`), then reordered locally. WARNING: the two ID reads
+  transfer every matching ID unbounded (upstream exposes no limit/offset).
+- FR-16.2: local filters apply BEFORE slicing on the union path: `client` (exact match on row `client`),
+  `town_contains` (case-insensitive substring on `town`) and `ids` (ID-set intersect, no fetch); the first
+  two, `sort_by=name|client` and any `extra_sqlfilters` (search variants, `idprof2_empty`) slim-fetch ALL
+  member rows in chunks of ≤200 IDs
+  (`properties=id,name,client,town`), sort locally (stable, tie-break by id; `desc` reverses), slice, then
+  page-fetch full rows. `fields` projects locally after the page fetch. `town_contains` +
+  `include_total` is refused (`ValueError`: total unknown without a full scan).
+- FR-16.3: modes 1..4 + `category_id` stay native passthrough (`category`+`mode`+`limit`, page via
+  `_apply_page`); on an EMPTY result (404) with `category_id` set, a raw `GET /categories/{id}`
+  disambiguates an unknown category (clear error) from a legitimately empty one (`[]`). Mode without
+  `category_id` passes through natively for all modes 0..4 (no category join upstream).
+- FR-16.4: `mode` is validated as an int in 0..4 (else `ValueError`); the server schema enum becomes
+  `[0,1,2,3,4]` on `get_customers`/`get_thirdparties_by_category`. Semantics: 0 = exact membership in
+  either category table (client-side union), 1 = current customers, 2 = prospects, 3 = neither (customer
+  category table), 4 = current suppliers (supplier category table); membership ≠ current status.
+- FR-16.5: `search_customers`/`search_thirdparties` gain an optional `mode` (0..4, default 0):
+  `category_id` + mode 1..4 → native; `category_id` + mode=0 → the union path with the user `sqlfilters`
+  ANDed into every upstream row fetch; without `category_id` the mode passes through natively.
+- FR-16.6: `include_total` (default false) on `get_customers`, `get_thirdparties_by_category` and
+  `get_suppliers` returns `{"total", "page", "limit", "items"}` instead of a bare list (native paths add
+  `pagination_data=1` and unwrap the upstream `{"data", "pagination"}` response; the union path counts
+  candidate IDs after local filters).
+- FR-16.7: unchanged: `get_members`/`get_products`/`get_contacts`/`get_projects` category handling,
+  `category_has_objects`, `set_thirdparty_category`, the throttle, `_apply_page`,
+  `_validate_list_window`. Tool descriptions/schemas, the `get_docs` topic `category_filters` (mode
+  table, bug explanation, union note), `docs/api-reference.md`, `README.md`, `CHANGELOG.md` and this
+  section are updated; version bumped to `20261224.1`.
 
 ## Data model
 

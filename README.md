@@ -38,6 +38,17 @@ coverage, and contributor workflows.
   status check in the API on 24.0.x and older), only sent orders are received.
 - **Advanced Search** – Server-side filtering for products, customers, and projects to minimize token
   usage and costs.
+- **Category filters (tags)** – `category_id` filtering on the list tools that support it upstream:
+  `get_members`, `get_customers` (+ `mode` 0-4: exact category membership vs current
+  customer/prospect/supplier status), `get_suppliers` (`mode=4` fixed), `get_products`, `get_contacts` (+
+  `thirdparty_ids`) and `get_projects`, the search variants on those endpoints (`search_customers`,
+  `search_thirdparties` — also with `mode` —, `search_products_by_ref`, `search_products_by_label`,
+  `search_projects`), plus `get_thirdparties_by_category` (one page, optional `include_total`) and the
+  existence-only `category_has_objects`. On `/thirdparties`, `mode=0` + `category_id` is resolved
+  client-side as an exact membership union over both category tables (the native upstream mode=0 category
+  join is broken on Dolibarr 21/24); modes 1-4 stay native. Bounded pagination (`1 <= limit <= 200`,
+  `page >= 1`) on these paths; see the `get_docs` topic `category_filters` for the routing table, the
+  mode table and the contact / ticket limitations.
 - **Async/await HTTP client** – Efficient Dolibarr API wrapper with structured error handling.
 - **Ready for MCP hosts** – STDIO transport compatible with Claude Desktop out of the box.
 - **Shared workflow with prestashop-mcp** – Identical developer ergonomics and documentation structure

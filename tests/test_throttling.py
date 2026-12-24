@@ -264,7 +264,7 @@ async def test_make_request_releases_slot_on_success(mock_request: AsyncMock) ->
         result = await client.request("GET", "users")
     assert result == {"ok": True}
     assert api_throttle._in_flight == 0
-    assert api_throttle._waiters == []
+    assert not api_throttle._waiters
 
 
 @pytest.mark.asyncio
@@ -281,4 +281,4 @@ async def test_make_request_releases_slot_on_api_error(mock_request: AsyncMock) 
         with pytest.raises(DolibarrAPIError):
             await client.request("GET", "users")
     assert api_throttle._in_flight == 0
-    assert api_throttle._waiters == []
+    assert not api_throttle._waiters
