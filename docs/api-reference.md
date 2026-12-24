@@ -21,8 +21,8 @@ scope that the sibling `prestashop-mcp` project implements for PrestaShop.
 | Status                               | `GET /status`                                                                                                         | `get_status`, `test_connection`                                                                                                                                                                                                                                                                                                                                                                     |
 | Search                               | `/products`, `/thirdparties`, `/projects`                                                                             | `search_products_by_ref`, `search_products_by_label`, `search_customers`, `search_thirdparties` (name/alias, exact `siren`/`siret` via idprof1/idprof2), `search_projects`, `resolve_product_ref` — all accept an optional `category_id` (native tag filter, ANDed with the search conditions) |                                                                                                                                                                                                                                                  |
 | Users                                | `/users`, `/users/info`, `/users/{id}`                                                                                | CRUD helpers under the *Users* group; `get_user_rights` (diagnose 403 rights errors via `users/info` or `users/{id}` with `includepermissions=1`)                                                                                                                                                                                                                                                   |
-| Third parties                        | `/thirdparties`                                                                                                       | Customer CRUD operations; `get_customers` also filters server-side by `client` (0-3), `idprof2_empty` (missing SIRET), `ids` (batch re-read), `sort_by`/`sort_order`, `category_id` (native tag filter) + `mode` (0=category membership, 1=current customers, 4=current suppliers), and projects rows onto a `fields` allowlist; `get_suppliers` lists current suppliers (`mode=4` fixed) with optional `category_id`; `update_customer`/`batch_update_customers` accept `note_private`/`note_public`; category tagging via `get_categories`, `get_thirdparties_by_category`, `set_thirdparty_category` |
-| Categories (tags)                    | `/categories`, `/categories/{id}/objects`, `/thirdparties` (native `category` filter)                                   | `get_categories` (list tags), `get_thirdparties_by_category` (ONE page of third parties linked to a tag via `GET /thirdparties` with `category`/`mode`/`limit`/`page`), `set_thirdparty_category` (link/unlink a tag on any third party), `category_has_objects` (existence-only boolean via `onlyids=1` — upstream transfers every matching ID, no limit/offset) |
+| Third parties                        | `/thirdparties`                                                                                                       | Customer CRUD operations; `get_customers` also filters server-side by `client` (0-3), `idprof2_empty` (missing SIRET), `ids` (batch re-read), `sort_by`/`sort_order`, `category_id` + `mode` 0-4 (0=exact membership union resolved client-side — the native upstream mode=0 category join is broken on Dolibarr 21/24; 1=current customers, 2=prospects, 3=neither, 4=current suppliers), optional `include_total`, and projects rows onto a `fields` allowlist; `get_suppliers` lists current suppliers (`mode=4` fixed) with optional `category_id` and `include_total`; `update_customer`/`batch_update_customers` accept `note_private`/`note_public`; category tagging via `get_categories`, `get_thirdparties_by_category`, `set_thirdparty_category` |
+| Categories (tags)                    | `/categories`, `/categories/{id}/objects`, `/thirdparties` (native `category` filter)                                   | `get_categories` (list tags), `get_thirdparties_by_category` (ONE page of third parties linked to a tag: mode=0 resolves an exact client-side membership union over both category tables via `categories/{id}/objects?onlyids=1` + one rowid-chain `GET /thirdparties`; modes 1-4 use the native `category`+`mode` filter; optional `include_total`), `set_thirdparty_category` (link/unlink a tag on any third party), `category_has_objects` (existence-only boolean via `onlyids=1` — upstream transfers every matching ID, no limit/offset) |
 | Products                             | `/products`                                                                                                           | Product CRUD operations; `get_products` accepts `page` and `category_id` (native tag filter) |
 | Members                              | `/members`                                                                                                            | `get_members` (paginated list with optional `category_id` native tag filter) |
 | Invoices                             | `/invoices`                                                                                                           | Invoice CRUD operations |
@@ -42,18 +42,35 @@ Every endpoint supports create, read, update and delete operations unless noted 
 instance that informed this reference currently contains live data for users, third parties and contacts;
 other modules respond with empty lists until records are created.
 
-## Category filters (FR-15)
+## Category filters (FR-15, FR-16)
 
 The MCP argument `category_id` maps to the upstream `category` query parameter on the list endpoints
 that natively support it: `get_members` (`/members`), `get_customers` + `get_suppliers`
-(`/thirdparties`, with `mode` 0/1/4), `get_products` (`/products`), `get_contacts` (`/contacts`,
+(`/thirdparties`, with `mode` 0-4), `get_products` (`/products`), `get_contacts` (`/contacts`,
 contact tags only) and `get_projects` (`/projects`), as well as the search variants on those
-endpoints (`search_customers`, `search_thirdparties`, `search_products_by_ref`,
-`search_products_by_label`, `search_projects`). `get_thirdparties_by_category` returns ONE page
-via `/thirdparties`. `get_tickets` has no native category filter. Category-aware list paths enforce
+endpoints (`search_customers`, `search_thirdparties` — both also with `mode` —,
+`search_products_by_ref`, `search_products_by_label`, `search_projects`).
+
+On `/thirdparties` the mode routing is (FR-16): `mode=0` + `category_id` is resolved CLIENT-SIDE as
+an exact membership union over both thirdparty category tables (member IDs from
+`categories/{id}/objects?type=customer|supplier&onlyids=1`, raw GETs — unknown category 404
+propagates; unioned, deduped, sorted by rowid, sliced by page, fetched with one rowid-chain
+`GET /thirdparties`) because the native upstream mode=0 category join is broken on Dolibarr
+21.0.0/24.0.4/24.0.5 (cross-join of both tables: 404 when the supplier table is empty, row
+multiplication otherwise) and is never sent. Modes 1-4 + `category_id` stay native; an empty native
+result with `category_id` set is disambiguated with a raw `GET /categories/{id}` (unknown category →
+error, existing → `[]`). Mode semantics: 0 = exact membership in either category table, 1 = current
+customers, 2 = prospects, 3 = neither (customer category table), 4 = current suppliers (supplier
+category table) — membership is not current status. The union's two ID reads transfer every matching
+ID unbounded (upstream exposes no limit/offset).
+
+`get_thirdparties_by_category` returns ONE page. `get_customers`, `get_thirdparties_by_category` and
+`get_suppliers` accept `include_total` (returns `{"total", "page", "limit", "items"}`; not combinable
+with `town_contains`). `get_tickets` has no native category filter. Category-aware list paths enforce
 `1 <= limit <= 200` and `page >= 1` (pages are 1-based, translated to Dolibarr's 0-based `page`);
 callers page until a short page or `[]`. See the `get_docs` topic `category_filters` for the routing
-table, mode semantics, existence-check guidance and the contact/ticket limitations.
+table, the mode table, the mode-0 join bug explanation, existence-check guidance and the
+contact/ticket limitations.
 
 ## Response Examples
 

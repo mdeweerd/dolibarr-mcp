@@ -231,19 +231,42 @@ _DOCS_TOPICS: dict[str, Any] = {
         "routing": (
             "Filter by category/tag (MCP argument category_id -> upstream 'category' parameter): "
             "get_members -> GET /members ; get_customers (category_id + mode) and get_suppliers (mode=4 "
-            "fixed) -> GET /thirdparties ; get_products -> GET /products ; get_contacts -> GET /contacts ; "
-            "get_projects -> GET /projects ; get_thirdparties_by_category -> GET /thirdparties (category + "
-            "mode + limit + page, ONE page). The same category_id argument applies to the search variants "
-            "on those endpoints: search_customers / search_thirdparties (GET /thirdparties), "
-            "search_products_by_ref / search_products_by_label (GET /products), search_projects "
+            "fixed) -> GET /thirdparties (mode=0 + category_id is resolved client-side as an exact membership "
+            "union — see mode0_join_bug / mode0_union_implementation; modes 1-4 go native) ; get_products -> "
+            "GET /products ; get_contacts -> GET /contacts ; "
+            "get_projects -> GET /projects ; get_thirdparties_by_category -> mode=0 union / modes 1-4 native "
+            "GET /thirdparties (ONE page). The same category_id argument applies to the search variants "
+            "on those endpoints: search_customers / search_thirdparties (GET /thirdparties, same mode "
+            "routing), search_products_by_ref / search_products_by_label (GET /products), search_projects "
             "(GET /projects) — ANDed with their search conditions. get_tickets and search_tickets have "
             "NO native category filter. Resolve a tag label to its category_id with get_categories."
         ),
         "mode_thirdparties": (
-            "On GET /thirdparties: mode=1 current customers (t.client IN 1,3), mode=4 current suppliers "
-            "(t.fournisseur=1), mode=0 (default) pure category membership in either the customer OR the "
-            "supplier category table. Category membership does not imply current customer/supplier "
-            "status, and vice versa."
+            "Mode table for the thirdparty list tools (get_customers, get_suppliers, "
+            "get_thirdparties_by_category, search_customers, search_thirdparties): mode=0 = exact membership "
+            "in either thirdparty category table; mode=1 = current customers (t.client IN 1,3), mode=2 = "
+            "prospects (t.client IN 2,3), mode=3 = neither (t.client=0) — modes 1-3 filter the CUSTOMER "
+            "category table; mode=4 = current suppliers (t.fournisseur=1) — the SUPPLIER category table. "
+            "Category membership does not imply current customer/supplier status, and vice versa."
+        ),
+        "mode0_join_bug": (
+            "UPSTREAM BUG (Dolibarr 21.0.0/24.0.4/24.0.5, api_thirdparties.class.php::index): sending "
+            "mode=0 (or omitting mode) together with category to GET /thirdparties cross-joins BOTH "
+            "llx_categorie_societe and llx_categorie_fournisseur. If the supplier table is empty the query "
+            "returns 0 rows (HTTP 404); if it is non-empty, rows are multiplied (pagination totals inflate, "
+            "duplicate IDs). The MCP server therefore NEVER sends mode=0 + category upstream (FR-16)."
+        ),
+        "mode0_union_implementation": (
+            "mode=0 + category_id is resolved CLIENT-SIDE as an exact membership union: member IDs are read "
+            "with raw GETs to categories/{id}/objects?type=customer&onlyids=1 and type=supplier&onlyids=1 "
+            "(an unknown category 404 propagates as an error; an existing empty category answers []), unioned, "
+            "deduped and sorted by rowid; the requested page slices that ID list and the page rows are fetched "
+            "with ONE rowid-chain GET /thirdparties call. WARNING: the two ID reads transfer EVERY matching ID "
+            "unbounded (upstream exposes no limit/offset) — same warning as category_has_objects; prefer "
+            "mode 1-4 (native, bounded) when the status filter is acceptable. include_total on the union path "
+            "counts the candidate IDs after local filters (client/town_contains/ids), not upstream sqlfilters "
+            "conditions. On native modes 1-4, an empty result with category_id set is disambiguated with a raw "
+            "GET /categories/{id}: unknown category → clear error, existing category → []."
         ),
         "existence": (
             "Check that a category contains objects: prefer the related list tool with category_id, "
@@ -1183,8 +1206,11 @@ def _all_tools():
                 "Search customers/third parties by name or alias. Use this whenever you need to find a customer "
                 "from a name in text instead of loading a full list. Pay attention to legal suffixes and exact matches "
                 "(e.g. 'GmbH' vs 'OG', 'Inc', etc.). Do not use get_customers for name-based search. Optional "
-                "category_id restricts the search to a category/tag (native upstream 'category' filter, ANDed "
-                "with the name condition)."
+                "category_id restricts the search to a category/tag, ANDed with the name condition: with mode 1-4 "
+                "the native upstream category+mode filter is used; with mode=0 (default) the exact membership "
+                "union is resolved client-side (the native upstream mode=0 category join is broken) and the name "
+                "condition is ANDed into every upstream row fetch. 'mode' without category_id passes through "
+                "natively (0=no status filter, 1=current customers, 2=prospects, 3=neither, 4=suppliers)."
             ),
             inputSchema={
                 "type": "object",
@@ -1200,7 +1226,16 @@ def _all_tools():
                     },
                     "category_id": {
                         "type": "integer",
-                        "description": "Optional category (tag) ID — native upstream 'category' filter on GET /thirdparties; see get_categories",
+                        "description": "Optional category (tag) ID — see get_categories; combined with mode (see description)",
+                    },
+                    "mode": {
+                        "type": "integer",
+                        "enum": [0, 1, 2, 3, 4],
+                        "description": (
+                            "Thirdparty list mode (default: 0): 0=exact category membership (client-side union when "
+                            "category_id is set), 1=current customers, 2=prospects, 3=neither, 4=current suppliers"
+                        ),
+                        "default": 0,
                     },
                 },
                 "required": ["query"],
@@ -1216,8 +1251,11 @@ def _all_tools():
                 '"12345678900012"} match exactly on idprof1/idprof2. Use kind to restrict the classification: '
                 "'customer', 'supplier' or 'any' (default). Apostrophes in the query are matched "
                 'via a single-character wildcard, so "O\'BRIEN" matches "O\'BRIEN". Optional category_id '
-                "restricts the search to a category/tag (native upstream 'category' filter, ANDed with the "
-                "other conditions)."
+                "restricts the search to a category/tag, ANDed with the other conditions: with mode 1-4 the "
+                "native upstream category+mode filter is used; with mode=0 (default) the exact membership union "
+                "is resolved client-side (the native upstream mode=0 category join is broken). 'mode' without "
+                "category_id passes through natively (0=no status filter, 1=current customers, 2=prospects, "
+                "3=neither, 4=suppliers)."
             ),
             inputSchema={
                 "type": "object",
@@ -1247,7 +1285,16 @@ def _all_tools():
                     },
                     "category_id": {
                         "type": "integer",
-                        "description": "Optional category (tag) ID — native upstream 'category' filter on GET /thirdparties, ANDed with the other conditions; see get_categories",
+                        "description": "Optional category (tag) ID — see get_categories; combined with mode (see description)",
+                    },
+                    "mode": {
+                        "type": "integer",
+                        "enum": [0, 1, 2, 3, 4],
+                        "description": (
+                            "Thirdparty list mode (default: 0): 0=exact category membership (client-side union when "
+                            "category_id is set), 1=current customers, 2=prospects, 3=neither, 4=current suppliers"
+                        ),
+                        "default": 0,
                     },
                 },
                 "additionalProperties": False,
@@ -1463,10 +1510,16 @@ def _all_tools():
                 "smallest id first, returning only id/name/idprof2. 'client' is the thirdparty type: 0=Other, "
                 "1=Customer, 2=Prospect, 3=Customer+Prospect. 'idprof2_empty' keeps rows whose SIRET (idprof2) "
                 "is empty. Use category_id when the user asks for customers/third parties of a category or tag "
-                "(resolve the tag label with get_categories): it maps to the upstream 'category' parameter. "
-                "'mode' qualifies the list: 0=pure category membership in either thirdparty category table "
-                "(default, keeps existing calls' meaning), 1=current customers only, 4=current suppliers only — "
-                "category membership is NOT the same as current customer/supplier status. "
+                "(resolve the tag label with get_categories). 'mode' qualifies the list: 0=exact membership in "
+                "either thirdparty category table (default; resolved CLIENT-SIDE as a union over both category "
+                "tables because the native upstream mode=0 category join is broken on Dolibarr 21/24 — the two "
+                "ID reads transfer every matching ID unbounded), 1=current customers (customer table), "
+                "2=prospects (customer table), 3=neither customer nor prospect (customer table), 4=current "
+                "suppliers (supplier table) — modes 1-3 filter the CUSTOMER category table, mode 4 the SUPPLIER "
+                "table, and membership is NOT current status. With category_id, an empty result distinguishes "
+                "an unknown category (error) from an empty one ([]). 'include_total=true' returns "
+                '{"total", "page", "limit", "items"} instead of a bare list; it cannot be combined with '
+                "town_contains (total unknown without a full scan). "
                 "DO NOT use this tool to search by name or SIREN/SIRET (use search_customers / search_thirdparties)."
             ),
             inputSchema={
@@ -1544,19 +1597,30 @@ def _all_tools():
                     "category_id": {
                         "type": "integer",
                         "description": (
-                            "Optional category (tag) ID — native upstream 'category' filter on GET /thirdparties; "
-                            "see get_categories to resolve a tag label. Combines with the other filters (AND)."
+                            "Optional category (tag) ID — see get_categories to resolve a tag label. With mode=0 "
+                            "the membership union is resolved client-side; with modes 1-4 the native upstream "
+                            "'category' filter is used. Combines with the other filters (AND)."
                         ),
                     },
                     "mode": {
                         "type": "integer",
-                        "enum": [0, 1, 4],
+                        "enum": [0, 1, 2, 3, 4],
                         "description": (
-                            "Thirdparty list mode (default: 0): 0=pure category membership matching either "
-                            "thirdparty category table, 1=current customers (t.client IN 1,3), 4=current suppliers "
-                            "(t.fournisseur=1). Category membership is not current customer/supplier status."
+                            "Thirdparty list mode (default: 0): 0=exact membership in either thirdparty category "
+                            "table (client-side union — the native upstream mode=0 category join is broken), "
+                            "1=current customers (t.client IN 1,3, customer table), 2=prospects (t.client IN 2,3, "
+                            "customer table), 3=neither (t.client=0, customer table), 4=current suppliers "
+                            "(t.fournisseur=1, supplier table). Membership is not current customer/supplier status."
                         ),
                         "default": 0,
+                    },
+                    "include_total": {
+                        "type": "boolean",
+                        "description": (
+                            'If true, return {"total", "page", "limit", "items"} instead of a bare list. '
+                            "Cannot be combined with town_contains (total unknown without a full scan)."
+                        ),
+                        "default": False,
                     },
                 },
                 "additionalProperties": False,
@@ -1570,7 +1634,9 @@ def _all_tools():
                 "page until a short page or [] means no more rows. Use category_id when the user asks for "
                 "suppliers of a category or tag (resolve the tag label with get_categories): with mode=4 the "
                 "category is matched in the supplier category table only — category membership is not the same "
-                'as current supplier status. Example: {"category_id": 7, "limit": 50}.'
+                "as current supplier status; an empty result distinguishes an unknown category (error) from an "
+                'empty one ([]). \'include_total=true\' returns {"total", "page", "limit", "items"}. '
+                'Example: {"category_id": 7, "limit": 50}.'
             ),
             inputSchema={
                 "type": "object",
@@ -1588,6 +1654,11 @@ def _all_tools():
                     "category_id": {
                         "type": "integer",
                         "description": "Optional category (tag) ID — native upstream 'category' filter; see get_categories",
+                    },
+                    "include_total": {
+                        "type": "boolean",
+                        "description": 'If true, return {"total", "page", "limit", "items"} instead of a bare list.',
+                        "default": False,
                     },
                 },
                 "additionalProperties": False,
@@ -1855,12 +1926,16 @@ def _all_tools():
             name="get_thirdparties_by_category",
             description=(
                 "List ONE page of third parties linked to a category/tag (customers, prospects, suppliers, "
-                "and other third parties) via the native 'category' filter on GET /thirdparties. Required: "
-                "category_id (see get_categories). Optional: limit (default 100, 1-200), page (default 1), "
-                "mode (default 0: pure category membership in either thirdparty category table; 1=current "
-                "customers, 4=current suppliers — membership is not current status). Page until a short page "
-                "or []: this tool returns ONE page, not all rows. "
-                'Example: {"category_id": 7, "limit": 50, "page": 2}.'
+                "and other third parties). Required: category_id (see get_categories). Optional: limit "
+                "(default 100, 1-200), page (default 1), mode (default 0), include_total (default false). "
+                "mode=0 resolves EXACT membership client-side as a union over both thirdparty category tables "
+                "(the native upstream mode=0 category join is broken on Dolibarr 21/24 and is never sent; the "
+                "two categories/{id}/objects ID reads transfer every matching ID unbounded — upstream exposes "
+                "no limit/offset). Modes 1-4 use the native upstream category+mode filter (1=current customers, "
+                "2=prospects, 3=neither — customer category table; 4=suppliers — supplier table). An unknown "
+                "category is an error, an existing empty category answers []. Page until a short page or []: "
+                "this tool returns ONE page, not all rows. 'include_total=true' returns "
+                '{"total", "page", "limit", "items"}. Example: {"category_id": 7, "limit": 50, "page": 2}.'
             ),
             inputSchema={
                 "type": "object",
@@ -1881,12 +1956,18 @@ def _all_tools():
                     },
                     "mode": {
                         "type": "integer",
-                        "enum": [0, 1, 4],
+                        "enum": [0, 1, 2, 3, 4],
                         "description": (
-                            "List mode (default: 0): 0=pure category membership (either category table), "
-                            "1=current customers, 4=current suppliers"
+                            "List mode (default: 0): 0=exact membership in either category table (client-side "
+                            "union — native upstream mode=0 join is broken), 1=current customers, 2=prospects, "
+                            "3=neither (customer table), 4=current suppliers (supplier table)"
                         ),
                         "default": 0,
+                    },
+                    "include_total": {
+                        "type": "boolean",
+                        "description": 'If true, return {"total", "page", "limit", "items"} instead of a bare list.',
+                        "default": False,
                     },
                 },
                 "required": ["category_id"],
@@ -5251,7 +5332,10 @@ async def handle_call_tool(name: str, arguments: dict):
                 limit = arguments.get("limit", 20)
                 sqlfilters = f"((t.nom:like:'%{query}%') OR (t.name_alias:like:'%{query}%'))"
                 result = await client.search_customers(
-                    sqlfilters=sqlfilters, limit=limit, category_id=arguments.get("category_id")
+                    sqlfilters=sqlfilters,
+                    limit=limit,
+                    category_id=arguments.get("category_id"),
+                    mode=arguments.get("mode", 0),
                 )
 
             elif name == "search_invoice_lines":
@@ -5287,7 +5371,10 @@ async def handle_call_tool(name: str, arguments: dict):
                 elif kind == "supplier":
                     sqlfilters += " AND (t.fournisseur:=:1)"
                 result = await client.search_thirdparties(
-                    sqlfilters=sqlfilters, limit=limit, category_id=arguments.get("category_id")
+                    sqlfilters=sqlfilters,
+                    limit=limit,
+                    category_id=arguments.get("category_id"),
+                    mode=arguments.get("mode", 0),
                 )
 
             elif name == "search_products_by_label":
@@ -5363,6 +5450,7 @@ async def handle_call_tool(name: str, arguments: dict):
                     ids=arguments.get("ids"),
                     category_id=arguments.get("category_id"),
                     mode=arguments.get("mode", 0),
+                    include_total=arguments.get("include_total", False),
                 )
 
             elif name == "get_customer_by_id":
@@ -5397,6 +5485,7 @@ async def handle_call_tool(name: str, arguments: dict):
                     limit=arguments.get("limit", 100),
                     page=arguments.get("page", 1),
                     mode=arguments.get("mode", 0),
+                    include_total=arguments.get("include_total", False),
                 )
 
             elif name == "category_has_objects":
@@ -5407,6 +5496,7 @@ async def handle_call_tool(name: str, arguments: dict):
                     limit=arguments.get("limit", 100),
                     page=arguments.get("page", 1),
                     category_id=arguments.get("category_id"),
+                    include_total=arguments.get("include_total", False),
                 )
 
             elif name == "get_members":

@@ -22,6 +22,11 @@ pointing at a reachable instance. Fixtures are uniquely named and cleaned up
 (untag + delete) so sequential runs on a shared instance do not collide. No
 category is created (no tool exists for that): the test reuses an existing
 customer-family tag and skips when the instance has none.
+
+FR-16 (``test_fr16_mode0_union_exact_membership_and_mode_subsets``) is the
+regression coverage for the upstream mode=0+category join bug: the old native
+code fails it on any instance where the supplier category table is empty or
+non-empty (404 / row multiplication); the client-side union passes.
 """
 
 import json
@@ -93,7 +98,7 @@ async def _first_thirdparty_category_id(session: ClientSession) -> int:
 
 @pytest.mark.asyncio
 async def test_native_category_filter_roundtrip():
-    """A tagged third party is found via the native category filter, one page at a time."""
+    """A tagged third party is found via the category filter (mode=0 union), one page at a time."""
     _config()  # skip early when no instance is configured
     tag = uuid.uuid4().hex[:8]
     async with mcp_session() as (session, _init_result):
@@ -184,3 +189,113 @@ async def test_category_aware_lists_answer_a_list():
         ):
             payload = _tool_payload(await session.call_tool(tool, args))
             assert isinstance(payload, list), f"{tool} did not answer a list: {payload!r}"
+
+
+@pytest.mark.asyncio
+async def test_fr16_mode0_union_exact_membership_and_mode_subsets():
+    """FR-16 regression coverage (the OLD native mode=0 code fails this on CI):
+
+    Tag three third parties of different client statuses (1=customer, 2=prospect,
+    3=customer+prospect) with an existing customer-family category, then assert:
+    - mode=0 (client-side union) returns EXACT membership, deduped across pages,
+      with an accurate include_total (the client=3 member appears exactly once);
+    - modes 1..4 return the correct status subsets (native passthrough);
+    - an unknown category is an error while an existing empty category answers [].
+    """
+    _config()
+    tag = uuid.uuid4().hex[:8]
+    async with mcp_session() as (session, _init_result):
+        category_id = await _first_thirdparty_category_id(session)
+        # client statuses: 1=customer, 2=prospect, 3=customer+prospect
+        # (create_customer has no client field; set it via update_customer)
+        soc_ids = {}
+        for status in (1, 2, 3):
+            soc_id = int(_tool_payload(await session.call_tool("create_customer", {"name": f"FR16-{tag}-C{status}"})))
+            await session.call_tool("update_customer", {"customer_id": soc_id, "client": status})
+            soc_ids[status] = soc_id
+        try:
+            for soc_id in soc_ids.values():
+                await session.call_tool(
+                    "set_thirdparty_category", {"customer_id": soc_id, "category_id": category_id, "action": "add"}
+                )
+
+            # --- mode=0 union: exact membership, deduped across pages, accurate total ---
+            first = _tool_payload(
+                await session.call_tool(
+                    "get_thirdparties_by_category",
+                    {"category_id": category_id, "limit": 200, "page": 1, "include_total": True},
+                )
+            )
+            assert isinstance(first, dict) and set(first) == {"total", "page", "limit", "items"}
+            total = int(first["total"])
+            assert total >= 3, f"union total {total} < 3 tagged third parties"
+
+            collected = [int(tp["id"]) for tp in first["items"]]
+            reached_end = len(first["items"]) < 200
+            for page in range(2, 27):  # safety cap: 25 pages of 200
+                if reached_end:
+                    break
+                payload = _tool_payload(
+                    await session.call_tool(
+                        "get_thirdparties_by_category", {"category_id": category_id, "limit": 200, "page": page}
+                    )
+                )
+                collected.extend(int(tp["id"]) for tp in payload)
+                reached_end = len(payload) < 200
+            for status, soc_id in soc_ids.items():
+                count = collected.count(soc_id)
+                assert count == 1, f"client={status} third party {soc_id} appears {count}x in the union (dedup broken)"
+            if reached_end:
+                assert len(set(collected)) == total, f"dedup/total mismatch: {len(set(collected))} unique vs total {total}"
+
+            # --- modes 1..4: native status subsets (only our fixtures asserted) ---
+            def our_ids(payload):
+                return {int(tp["id"]) for tp in payload} & set(soc_ids.values())
+
+            mode1 = our_ids(
+                _tool_payload(await session.call_tool("get_customers", {"category_id": category_id, "mode": 1, "limit": 200}))
+            )
+            assert soc_ids[1] in mode1 and soc_ids[3] in mode1 and soc_ids[2] not in mode1, f"mode=1 subset wrong: {mode1}"
+            mode2 = our_ids(
+                _tool_payload(await session.call_tool("get_customers", {"category_id": category_id, "mode": 2, "limit": 200}))
+            )
+            assert soc_ids[2] in mode2 and soc_ids[3] in mode2 and soc_ids[1] not in mode2, f"mode=2 subset wrong: {mode2}"
+            mode3 = our_ids(
+                _tool_payload(await session.call_tool("get_customers", {"category_id": category_id, "mode": 3, "limit": 200}))
+            )
+            assert not (mode3 & set(soc_ids.values())), f"mode=3 must exclude our tagged third parties: {mode3}"
+            mode4 = our_ids(
+                _tool_payload(await session.call_tool("get_customers", {"category_id": category_id, "mode": 4, "limit": 200}))
+            )
+            assert not (mode4 & set(soc_ids.values())), f"mode=4 (supplier table) must exclude our customer-table tags: {mode4}"
+
+            # --- unknown category is an error (union path AND native guard) ---
+            for args in ({"category_id": 999999999}, {"category_id": 999999999, "mode": 1}):
+                result = await session.call_tool("get_thirdparties_by_category", args)
+                assert result.isError, f"unknown category accepted: {args} -> {result.content}"
+
+            # --- existing EMPTY category answers [] (not an error) ---
+            categories = _tool_payload(await session.call_tool("get_categories", {"type": "customer", "limit": 100}))
+            empty_id = None
+            for category in categories:
+                cid = int(category["id"])
+                has_customer = _tool_payload(
+                    await session.call_tool("category_has_objects", {"category_id": cid, "type": "customer"})
+                )
+                has_supplier = _tool_payload(
+                    await session.call_tool("category_has_objects", {"category_id": cid, "type": "supplier"})
+                )
+                if not has_customer and not has_supplier:
+                    empty_id = cid
+                    break
+            if empty_id is None:
+                pytest.skip("No empty customer-family category on this instance")
+            for empty_args in ({"category_id": empty_id}, {"category_id": empty_id, "mode": 1}):
+                payload = _tool_payload(await session.call_tool("get_thirdparties_by_category", empty_args))
+                assert payload == [], f"empty category must answer []: {empty_args} -> {payload!r}"
+        finally:
+            for soc_id in soc_ids.values():
+                await session.call_tool(
+                    "set_thirdparty_category", {"customer_id": soc_id, "category_id": category_id, "action": "remove"}
+                )
+                await session.call_tool("delete_customer", {"customer_id": soc_id})

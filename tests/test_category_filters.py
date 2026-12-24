@@ -67,15 +67,10 @@ def _mock_client(MockClient, **methods):
             {"limit": 100, "category": 9, "thirdparty_ids": "42", "page": 1},
         ),
         ("get_projects", {"category_id": 4}, "projects", {"limit": 100, "category": 4}),
-        ("get_customers", {"category_id": 7}, "thirdparties", {"limit": 100, "mode": 0, "category": 7}),
         ("get_customers", {}, "thirdparties", {"limit": 100, "mode": 0}),
         ("get_customers", {"category_id": 7, "mode": 1}, "thirdparties", {"limit": 100, "mode": 1, "category": 7}),
-        (
-            "get_thirdparties_by_category",
-            {"category_id": 7},
-            "thirdparties",
-            {"limit": 100, "category": 7, "mode": 0},
-        ),
+        ("get_customers", {"category_id": 7, "mode": 2}, "thirdparties", {"limit": 100, "mode": 2, "category": 7}),
+        ("get_customers", {"category_id": 7, "mode": 3}, "thirdparties", {"limit": 100, "mode": 3, "category": 7}),
         (
             "get_thirdparties_by_category",
             {"category_id": 7, "limit": 50, "page": 2, "mode": 4},
@@ -85,6 +80,7 @@ def _mock_client(MockClient, **methods):
     ],
 )
 async def test_native_category_filter_sends_exact_upstream_params(client, method, kwargs, endpoint, expected):
+    """Native paths only: mode=0 + category_id is NEVER sent upstream (FR-16 R1) — see the union tests."""
     with patch.object(client, "request", new=AsyncMock(return_value=[])) as mock_request:
         await getattr(client, method)(**kwargs)
     mock_request.assert_called_once()
@@ -104,12 +100,64 @@ async def test_native_category_filter_sends_exact_upstream_params(client, method
     [
         ("search_customers", "thirdparties"),
         ("search_thirdparties", "thirdparties"),
+    ],
+)
+async def test_search_variants_native_mode_sends_category_mode_sqlfilters(client, method, endpoint):
+    """FR-16 R6: category_id + mode 1..4 → native category+mode+sqlfilters in ONE request."""
+    with patch.object(client, "request", new=AsyncMock(return_value=[])) as mock_request:
+        await getattr(client, method)(sqlfilters="(t.nom:like:'%ACME%')", category_id=7, mode=1)
+    call = mock_request.call_args
+    assert call.args == ("GET", endpoint)
+    assert call.kwargs["params"] == {"limit": 20, "sqlfilters": "(t.nom:like:'%ACME%')", "mode": 1, "category": 7}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, endpoint",
+    [
+        ("search_customers", "thirdparties"),
+        ("search_thirdparties", "thirdparties"),
+    ],
+)
+async def test_search_variants_without_category_pass_mode_natively(client, method, endpoint):
+    """FR-16 R6/R4: no category_id → mode passes through natively (mode=0 is safe upstream)."""
+    with patch.object(client, "request", new=AsyncMock(return_value=[])) as mock_request:
+        await getattr(client, method)(sqlfilters="(t.nom:like:'%ACME%')")
+    call = mock_request.call_args
+    assert call.args == ("GET", endpoint)
+    params = call.kwargs["params"]
+    assert params["mode"] == 0
+    assert "category" not in params
+    assert params["sqlfilters"] == "(t.nom:like:'%ACME%')"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, endpoint",
+    [
         ("search_products", "products"),
         ("search_projects", "projects"),
     ],
 )
-async def test_search_variants_send_category_with_sqlfilters(client, method, endpoint):
-    """category_id is ANDed with the search conditions in ONE upstream request."""
+async def test_product_project_search_variants_unchanged_without_category(client, method, endpoint):
+    """R12/R6: search_products/search_projects keep their exact request shape (no mode param)."""
+    with patch.object(client, "request", new=AsyncMock(return_value=[])) as mock_request:
+        await getattr(client, method)(sqlfilters="(t.nom:like:'%ACME%')")
+    call = mock_request.call_args
+    assert call.args == ("GET", endpoint)
+    assert call.kwargs["params"] == {"limit": 20, "sqlfilters": "(t.nom:like:'%ACME%')"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, endpoint",
+    [
+        ("search_products", "products"),
+        ("search_projects", "projects"),
+    ],
+)
+async def test_product_project_search_variants_category_stays_native(client, method, endpoint):
+    """R12: /products and /projects category filters are not affected by the thirdparties mode-0 bug."""
     with patch.object(client, "request", new=AsyncMock(return_value=[])) as mock_request:
         await getattr(client, method)(sqlfilters="(t.nom:like:'%ACME%')", category_id=7)
     call = mock_request.call_args
@@ -136,8 +184,9 @@ async def test_search_variants_validate_limit(client, method, bad_limit):
     ["search_customers", "search_thirdparties", "search_products", "search_projects"],
 )
 async def test_search_variants_empty_404_becomes_empty_list(client, method):
+    """Without category_id the native search path maps an empty 404 to []."""
     with patch.object(client, "request", new=AsyncMock(side_effect=DolibarrAPIError("none found", 404))):
-        result = await getattr(client, method)(sqlfilters="(t.ref:like:'%X%')", category_id=7)
+        result = await getattr(client, method)(sqlfilters="(t.ref:like:'%X%')")
     assert result == []
 
 
@@ -174,7 +223,7 @@ async def test_search_projects_dispatch_passes_category_id():
         ("get_contacts", {}),
         ("get_projects", {}),
         ("get_customers", {}),
-        ("get_thirdparties_by_category", {"category_id": 7}),
+        ("get_thirdparties_by_category", {"category_id": 7, "mode": 1}),
     ],
 )
 @pytest.mark.parametrize("page, expected", [(1, None), (2, 1), (3, 2)])
@@ -216,7 +265,7 @@ async def test_limit_validation_rejects_out_of_range(client, method, kwargs, bad
         ("get_contacts", {}),
         ("get_projects", {}),
         ("get_customers", {}),
-        ("get_thirdparties_by_category", {"category_id": 7}),
+        ("get_thirdparties_by_category", {"category_id": 7, "mode": 1}),
     ],
 )
 @pytest.mark.parametrize("good_limit", [1, 200])
@@ -253,12 +302,13 @@ async def test_page_validation_rejects_below_one(client, method, kwargs, bad_pag
 
 
 @pytest.mark.asyncio
-async def test_combined_category_and_status_conditions_in_one_request(client):
+async def test_combined_category_and_status_conditions_native_mode(client):
+    """FR-16 R3: modes 1..4 + category_id stay native — category+mode+sqlfilters in ONE request."""
     with patch.object(client, "request", new=AsyncMock(return_value=[])) as mock_request:
-        await client.get_customers(category_id=7, client=1, idprof2_empty=True)
+        await client.get_customers(category_id=7, mode=1, client=1, idprof2_empty=True)
     params = mock_request.call_args.kwargs["params"]
     assert params["category"] == 7
-    assert params["mode"] == 0
+    assert params["mode"] == 1
     assert params["sqlfilters"] == "(t.client:=:1) AND ((t.siret:is:null) OR (t.siret:=:''))"
 
 
@@ -277,18 +327,48 @@ async def test_combined_category_status_and_ref_on_projects(client):
     "method, kwargs, endpoint",
     [
         ("get_members", {"category_id": 3}, "members"),
-        ("get_suppliers", {"category_id": 7}, "thirdparties"),
         ("get_products", {"category_id": 5}, "products"),
         ("get_contacts", {"category_id": 9}, "contacts"),
         ("get_projects", {"category_id": 4}, "projects"),
-        ("get_customers", {"category_id": 7}, "thirdparties"),
-        ("get_thirdparties_by_category", {"category_id": 7}, "thirdparties"),
+        ("get_customers", {}, "thirdparties"),
+        ("get_suppliers", {}, "thirdparties"),
     ],
 )
 async def test_empty_404_becomes_empty_list(client, method, kwargs, endpoint):
+    """Native paths without category_id (or with a native mode) map an empty 404 to [].
+
+    Note: get_suppliers/get_customers WITH category_id hit the FR-16 R3 existence
+    guard on 404 (see the guard tests); mode=0 + category_id is the union path
+    where an objects-GET 404 propagates (unknown category is an error).
+    """
     with patch.object(client, "request", new=AsyncMock(side_effect=DolibarrAPIError("none found", 404))):
         result = await getattr(client, method)(**kwargs)
     assert result == []
+
+
+@pytest.mark.asyncio
+async def test_native_empty_404_with_category_existing_category_returns_empty(client):
+    """FR-16 R3 guard: native mode + category_id + 404 + existing category → []."""
+    with patch.object(client, "request") as mock_request:
+        mock_request.side_effect = [
+            DolibarrAPIError("No suppliers found", 404),
+            {"id": 7, "type": 1},  # existence guard: category exists
+        ]
+        result = await client.get_suppliers(category_id=7)
+    assert result == []
+    assert mock_request.call_args_list[1].args == ("GET", "categories/7")
+
+
+@pytest.mark.asyncio
+async def test_native_empty_404_with_category_unknown_category_raises(client):
+    """FR-16 R3 guard: native mode + category_id + 404 + unknown category → clear error."""
+    with patch.object(client, "request") as mock_request:
+        mock_request.side_effect = [
+            DolibarrAPIError("No suppliers found", 404),
+            DolibarrAPIError("category not found", 404),
+        ]
+        with pytest.raises(DolibarrAPIError, match="Unknown category_id 7"):
+            await client.get_suppliers(category_id=7)
 
 
 @pytest.mark.asyncio
@@ -296,12 +376,12 @@ async def test_empty_404_becomes_empty_list(client, method, kwargs, endpoint):
     "method, kwargs",
     [
         ("get_members", {"category_id": 3}),
-        ("get_suppliers", {"category_id": 7}),
         ("get_products", {"category_id": 5}),
         ("get_contacts", {"category_id": 9}),
         ("get_projects", {"category_id": 4}),
-        ("get_customers", {"category_id": 7}),
-        ("get_thirdparties_by_category", {"category_id": 7}),
+        ("get_customers", {}),
+        ("get_suppliers", {}),
+        ("get_customers", {"category_id": 7, "mode": 1}),
     ],
 )
 async def test_non_list_response_becomes_empty_list(client, method, kwargs):
@@ -319,7 +399,8 @@ async def test_contacts_empty_thirdparty_ids_returns_empty_without_http(client):
 
 
 # ---------------------------------------------------------------------------
-# Native category reads never touch /categories/{id}/objects or per-ID fetches
+# Request shapes: native reads never touch /categories/{id}/objects; the
+# mode=0 union reads ONLY the two objects GETs + rowid-chain fetches
 # ---------------------------------------------------------------------------
 
 
@@ -332,17 +413,42 @@ async def test_contacts_empty_thirdparty_ids_returns_empty_without_http(client):
         ("get_products", {"category_id": 5}),
         ("get_contacts", {"category_id": 9}),
         ("get_projects", {"category_id": 4}),
-        ("get_customers", {"category_id": 7}),
-        ("get_thirdparties_by_category", {"category_id": 7}),
+        ("get_customers", {"category_id": 7, "mode": 1}),
+        ("get_thirdparties_by_category", {"category_id": 7, "mode": 4}),
     ],
 )
 async def test_native_category_reads_make_no_objects_or_per_id_request(client, method, kwargs):
+    """Native paths (incl. modes 1..4 + category) never read /categories/{id}/objects."""
     with patch.object(client, "request", new=AsyncMock(return_value=[{"id": 1}])) as mock_request:
         await getattr(client, method)(**kwargs)
     for call in mock_request.call_args_list:
         endpoint = call.args[1]
         assert not endpoint.startswith("categories/"), f"unexpected objects read: {endpoint}"
         assert endpoint.count("/") == 0, f"unexpected per-ID fetch: {endpoint}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, kwargs",
+    [
+        ("get_customers", {"category_id": 7}),
+        ("get_thirdparties_by_category", {"category_id": 7}),
+    ],
+)
+async def test_mode0_union_reads_only_objects_gets_and_rowid_chain(client, method, kwargs):
+    """FR-16 R1/R2: mode=0 + category NEVER hits the native list with category; only the
+    two objects GETs (onlyids=1) and rowid-chain /thirdparties fetches (no per-ID fetch)."""
+    with patch.object(client, "request", new=AsyncMock(return_value=[{"id": 1}])) as mock_request:
+        await getattr(client, method)(**kwargs)
+    endpoints = [call.args[1] for call in mock_request.call_args_list]
+    assert endpoints[:2] == ["categories/7/objects", "categories/7/objects"]
+    for call in mock_request.call_args_list[2:]:
+        endpoint = call.args[1]
+        assert endpoint == "thirdparties", f"unexpected endpoint: {endpoint}"
+        params = call.kwargs["params"]
+        assert "category" not in params, "mode=0 + category must never be sent upstream (R1)"
+        assert "mode" not in params or params.get("mode") != 0
+        assert "t.rowid:=:" in params["sqlfilters"]
 
 
 # ---------------------------------------------------------------------------
@@ -358,7 +464,7 @@ async def test_get_customers_defaults_mode_zero(client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", [0, 1, 4])
+@pytest.mark.parametrize("mode", [0, 1, 2, 3, 4])
 async def test_get_customers_sends_explicit_mode(client, mode):
     with patch.object(client, "request", new=AsyncMock(return_value=[])) as mock_request:
         await client.get_customers(mode=mode)
@@ -375,12 +481,20 @@ async def test_get_suppliers_fixes_mode_four(client):
 
 
 @pytest.mark.asyncio
-async def test_get_thirdparties_by_category_compatibility_path_one_page(client):
-    """category + mode + limit + page params, ONE request, ONE page returned."""
-    with patch.object(client, "request", new=AsyncMock(return_value=[{"id": 42}, {"id": 43}])) as mock_request:
+async def test_get_thirdparties_by_category_mode0_union_one_page(client):
+    """FR-16 R2: mode=0 returns ONE page via the client-side union (2 objects GETs + 1 rowid-chain fetch)."""
+    with patch.object(client, "request") as mock_request:
+        mock_request.side_effect = [
+            [42, 43],  # customer table IDs
+            [43, 44],  # supplier table IDs (43 in both → deduped)
+            [{"id": 42}, {"id": 43}],  # page fetch (limit=2 slices [42, 43, 44])
+        ]
         result = await client.get_thirdparties_by_category(7, limit=2, page=1, mode=0)
-    mock_request.assert_called_once()
-    assert mock_request.call_args.kwargs["params"] == {"limit": 2, "category": 7, "mode": 0}
+    assert mock_request.call_count == 3
+    page_call = mock_request.call_args_list[2]
+    assert page_call.args == ("GET", "thirdparties")
+    assert page_call.kwargs["params"]["sqlfilters"] == "((t.rowid:=:42) OR (t.rowid:=:43))"
+    assert page_call.kwargs["params"]["limit"] == 2
     assert result == [{"id": 42}, {"id": 43}]
 
 
@@ -518,7 +632,7 @@ async def test_get_suppliers_dispatch():
     with patch("dolibarr_mcp.dolibarr_mcp_server.DolibarrClient") as MockClient:
         client = _mock_client(MockClient, get_suppliers=[])
         await handle_call_tool("get_suppliers", {"category_id": 7})
-        client.get_suppliers.assert_called_once_with(limit=100, page=1, category_id=7)
+        client.get_suppliers.assert_called_once_with(limit=100, page=1, category_id=7, include_total=False)
 
 
 @pytest.mark.asyncio
@@ -614,11 +728,12 @@ def test_escape_sqlfilter_value_is_the_server_helper():
         ("get_products", {"category_id": "5"}, "category"),
         ("get_contacts", {"category_id": "9"}, "category"),
         ("get_projects", {"category_id": "4"}, "category"),
-        ("get_customers", {"category_id": "7"}, "category"),
-        ("get_thirdparties_by_category", {"category_id": "7"}, "category"),
+        ("get_customers", {"category_id": "7", "mode": 1}, "category"),
+        ("get_thirdparties_by_category", {"category_id": "7", "mode": 1}, "category"),
     ],
 )
 async def test_numeric_ids_are_cast_to_int(client, method, kwargs, key):
+    """Native paths cast category_id to int (mode=0 union paths cast in the objects-GET URL — see FR-16 tests)."""
     with patch.object(client, "request", new=AsyncMock(return_value=[])) as mock_request:
         await getattr(client, method)(**kwargs)
     value = mock_request.call_args.kwargs["params"][key]

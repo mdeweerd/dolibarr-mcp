@@ -8,13 +8,37 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ### Changed
 
+- FIX (FR-16): the upstream Dolibarr `mode=0` + `category` join on `GET /thirdparties` is broken on
+  21.0.0/24.0.4/24.0.5 (it cross-joins BOTH thirdparty category tables: an empty supplier table 404s, a
+  non-empty one multiplies rows). `mode=0` + `category_id` is therefore no longer sent upstream (R1): it
+  is resolved CLIENT-SIDE as an exact membership union — member IDs are read with raw GETs to
+  `categories/{id}/objects?type=customer&onlyids=1` and `type=supplier&onlyids=1` (an unknown category
+  404 propagates as an error; an existing empty category answers `[]`), unioned, deduped, sorted by
+  rowid, sliced by the 1-based `page`, and the page rows are fetched with ONE rowid-chain
+  `GET /thirdparties` call. WARNING: the two ID reads transfer every matching ID unbounded (upstream
+  exposes no limit/offset). This fixes `get_thirdparties_by_category({category_id})` wrongly returning
+  `[]` on instances with no supplier categories. Modes 1..4 + `category_id` stay native passthrough; on
+  an empty native result with `category_id` set, a raw `GET /categories/{id}` disambiguates an unknown
+  category (clear error) from a legitimately empty one (`[]`).
+- (FR-16) the `mode` enum extends to `[0,1,2,3,4]` on `get_customers`/`get_thirdparties_by_category`
+  (validated client-side: int in 0..4 else `ValueError`): 0 = exact membership in either category table
+  (client-side union), 1 = current customers, 2 = prospects, 3 = neither (customer category table), 4 =
+  current suppliers (supplier category table). `search_customers`/`search_thirdparties` gain an optional
+  `mode` (default 0): with `category_id` + mode 1..4 the native `category`+`mode` filter is used; with
+  mode=0 the union path is used with the search `sqlfilters` ANDed into every upstream row fetch (the
+  page slice is taken from the filtered rows, so matches beyond the first `limit` member IDs are not
+  missed); without `category_id` the mode passes through natively.
+- (FR-16) new `include_total` (default false) on `get_customers`, `get_thirdparties_by_category` and
+  `get_suppliers`: returns `{"total", "page", "limit", "items"}` instead of a bare list (native paths
+  unwrap the upstream `pagination_data` block; the union path counts candidate IDs after local filters).
+  `include_total` cannot be combined with `town_contains` (`ValueError`: total unknown without a full
+  scan).
 - BREAKING (FR-15.3): `get_thirdparties_by_category` is refactored to `GET /thirdparties` with the native
   `category`/`mode`/`limit`/`page` parameters and returns ONE page instead of all rows — callers that
   relied on receiving every row must now page until a short page or `[]`. The per-ID fetch loop over
   `categories/{id}/objects` (and the `onlyids=1` workaround it carried) is removed; the tool keeps its
   name and `category_id` argument and gains optional `limit` (default 100), `page` (default 1) and `mode`
-  (default 0 = pure category membership in either thirdparty category table, which keeps the old
-  resolved-type meaning; 1 = current customers, 4 = current suppliers).
+  (default 0; see the FR-16 entry above — mode=0 is now a client-side union, modes 1..4 native).
 - BREAKING (FR-15.4): `limit=0` is now rejected on every new or changed category-aware list path
   (`get_members`, `get_suppliers`, `get_customers`, `get_products`, `get_contacts`, `get_projects`,
   `get_thirdparties_by_category` and the search variants `search_customers`, `search_thirdparties`,

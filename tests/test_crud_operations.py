@@ -430,15 +430,22 @@ class TestCRUDOperations:
                 await client._resolve_category_type(7)
 
     @pytest.mark.asyncio
-    async def test_get_thirdparties_by_category_uses_native_category_filter(self, client):
-        """FR-15.3: ONE page via GET /thirdparties with category/mode/limit/page — no objects read, no per-ID fetch."""
+    async def test_get_thirdparties_by_category_mode0_uses_client_side_union(self, client):
+        """FR-16 R2: mode=0 reads both category tables (raw GETs) then ONE rowid-chain page fetch."""
         with patch.object(client, "request") as mock_request:
-            mock_request.return_value = [{"id": 42, "name": "ACME"}]
+            mock_request.side_effect = [
+                [42],  # customer table member IDs
+                [],  # supplier table member IDs
+                [{"id": 42, "name": "ACME"}],  # rowid-chain page fetch
+            ]
             result = await client.get_thirdparties_by_category(7)
-        mock_request.assert_called_once()
-        call = mock_request.call_args
-        assert call.args == ("GET", "thirdparties")
-        assert call.kwargs["params"] == {"limit": 100, "category": 7, "mode": 0}
+        calls = mock_request.call_args_list
+        assert calls[0].args == ("GET", "categories/7/objects")
+        assert calls[0].kwargs["params"] == {"type": "customer", "onlyids": 1}
+        assert calls[1].args == ("GET", "categories/7/objects")
+        assert calls[1].kwargs["params"] == {"type": "supplier", "onlyids": 1}
+        assert calls[2].args == ("GET", "thirdparties")
+        assert calls[2].kwargs["params"]["sqlfilters"] == "((t.rowid:=:42))"
         assert result == [{"id": 42, "name": "ACME"}]
 
     @pytest.mark.asyncio
@@ -451,11 +458,34 @@ class TestCRUDOperations:
         assert result == [{"id": 99, "name": "Supplier Corp"}]
 
     @pytest.mark.asyncio
-    async def test_get_thirdparties_by_category_empty_404_returns_empty(self, client):
+    async def test_get_thirdparties_by_category_unknown_category_404_propagates(self, client):
+        """FR-16 R2: mode=0 union — an unknown category 404 is an error, never []."""
         with patch.object(client, "request") as mock_request:
-            mock_request.side_effect = DolibarrAPIError("No third parties found", 404)
-            result = await client.get_thirdparties_by_category(7)
+            mock_request.side_effect = DolibarrAPIError("category not found", 404)
+            with pytest.raises(DolibarrAPIError, match="category not found"):
+                await client.get_thirdparties_by_category(7)
+
+    @pytest.mark.asyncio
+    async def test_get_thirdparties_by_category_native_empty_existing_category_returns_empty(self, client):
+        """FR-16 R3: native mode + empty result + existing category → [] (after the existence guard)."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                DolibarrAPIError("No customers found", 404),  # native list read
+                {"id": 7, "type": 2},  # existence guard: category exists
+            ]
+            result = await client.get_thirdparties_by_category(7, mode=1)
         assert result == []
+
+    @pytest.mark.asyncio
+    async def test_get_thirdparties_by_category_native_empty_unknown_category_raises(self, client):
+        """FR-16 R3: native mode + empty result + unknown category → clear error."""
+        with patch.object(client, "request") as mock_request:
+            mock_request.side_effect = [
+                DolibarrAPIError("No customers found", 404),  # native list read
+                DolibarrAPIError("category not found", 404),  # existence guard
+            ]
+            with pytest.raises(DolibarrAPIError, match="Unknown category_id 7"):
+                await client.get_thirdparties_by_category(7, mode=1)
 
     @pytest.mark.asyncio
     async def test_get_thirdparties_by_category_non_list_returns_empty(self, client):

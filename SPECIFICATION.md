@@ -389,6 +389,50 @@ is applied to search variants that use the same endpoint.
   minimal example and category-related trigger words, and carries the response hint to page until a
   short page or `[]`. Long guidance lives in `get_docs`.
 
+### FR-16 — Fix thirdparty category filtering (upstream mode-0 + category join is broken)
+
+Verified root cause (Dolibarr `api_thirdparties.class.php::index()`, identical on 21.0.0/24.0.4/24.0.5):
+sending `mode=0` (or omitting `mode`) together with `category` to `GET /thirdparties` cross-joins BOTH
+`llx_categorie_societe` and `llx_categorie_fournisseur` — an empty supplier category table yields 0 rows
+(HTTP 404), a non-empty one multiplies rows (inflated totals, duplicate IDs). FR-15's default mode=0 hit
+this bug, and `_get_list`'s 404→`[]` mapping silently converted it into "empty category".
+
+- FR-16.1: `mode=0` + `category_id` is NEVER sent upstream. It is resolved client-side in
+  `dolibarr_client.py` (shared private helper `_get_thirdparties_category_union`) as an exact membership
+  union: member IDs are read with RAW GETs (404 propagates — an unknown category is an error, never `[]`)
+  to `categories/{id}/objects?type=customer&onlyids=1` and `type=supplier&onlyids=1`, unioned, deduped and
+  sorted by rowid; the 1-based MCP `page` slices that ID list and the page rows are fetched with ONE
+  rowid-chain `GET /thirdparties` call (`sqlfilters` = `((t.rowid:=:i) OR ...)`, `limit=len(page_ids)`,
+  `page=0`, `sortfield=t.rowid`, `sortorder=ASC`), then reordered locally. WARNING: the two ID reads
+  transfer every matching ID unbounded (upstream exposes no limit/offset).
+- FR-16.2: local filters apply BEFORE slicing on the union path: `client` (exact match on row `client`),
+  `town_contains` (case-insensitive substring on `town`) and `ids` (ID-set intersect, no fetch); the first
+  two, `sort_by=name|client` and any `extra_sqlfilters` (search variants, `idprof2_empty`) slim-fetch ALL
+  member rows in chunks of ≤200 IDs
+  (`properties=id,name,client,town`), sort locally (stable, tie-break by id; `desc` reverses), slice, then
+  page-fetch full rows. `fields` projects locally after the page fetch. `town_contains` +
+  `include_total` is refused (`ValueError`: total unknown without a full scan).
+- FR-16.3: modes 1..4 + `category_id` stay native passthrough (`category`+`mode`+`limit`, page via
+  `_apply_page`); on an EMPTY result (404) with `category_id` set, a raw `GET /categories/{id}`
+  disambiguates an unknown category (clear error) from a legitimately empty one (`[]`). Mode without
+  `category_id` passes through natively for all modes 0..4 (no category join upstream).
+- FR-16.4: `mode` is validated as an int in 0..4 (else `ValueError`); the server schema enum becomes
+  `[0,1,2,3,4]` on `get_customers`/`get_thirdparties_by_category`. Semantics: 0 = exact membership in
+  either category table (client-side union), 1 = current customers, 2 = prospects, 3 = neither (customer
+  category table), 4 = current suppliers (supplier category table); membership ≠ current status.
+- FR-16.5: `search_customers`/`search_thirdparties` gain an optional `mode` (0..4, default 0):
+  `category_id` + mode 1..4 → native; `category_id` + mode=0 → the union path with the user `sqlfilters`
+  ANDed into every upstream row fetch; without `category_id` the mode passes through natively.
+- FR-16.6: `include_total` (default false) on `get_customers`, `get_thirdparties_by_category` and
+  `get_suppliers` returns `{"total", "page", "limit", "items"}` instead of a bare list (native paths add
+  `pagination_data=1` and unwrap the upstream `{"data", "pagination"}` response; the union path counts
+  candidate IDs after local filters).
+- FR-16.7: unchanged: `get_members`/`get_products`/`get_contacts`/`get_projects` category handling,
+  `category_has_objects`, `set_thirdparty_category`, the throttle, `_apply_page`,
+  `_validate_list_window`. Tool descriptions/schemas, the `get_docs` topic `category_filters` (mode
+  table, bug explanation, union note), `docs/api-reference.md`, `README.md`, `CHANGELOG.md` and this
+  section are updated; version bumped to `20261224.1`.
+
 ## Data model
 
 The server is stateless; it holds only:
