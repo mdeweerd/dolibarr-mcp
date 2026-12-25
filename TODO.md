@@ -5,6 +5,15 @@ recorded in git history and CHANGELOG.md).
 
 ## In progress
 
+- [x] FR-17 — extrafield tools on branch `feat/extrafield-tools` (stacked on `feat/category-filters`
+  @ `2fb5eee`): definitions CRUD over `/setup/extrafields` (`get_extrafields`, `get_extrafield`,
+  `create_extrafield`, `update_extrafield` with client-side GET-merge-PUT, `delete_extrafield`;
+  admin-only upstream surfaced + documented; `thirdparty`→`societe`/`contact`→`socpeople` normalized
+  client-side) + values on objects (`get_object_extrafields`, `set_object_extrafields` via
+  `array_options`, 14-type enum, `intervention` refused on set). Done: 7 tools, 63 tests in
+  `tests/test_extrafields.py` (765 passed total), docs/api-reference.md + README.md + CHANGELOG.md,
+  version `20261225.1`. Do NOT push or open a PR. Spec: FR-17 in `SPECIFICATION.md`.
+
 - [x] FR-15 — native category filters + bounded pagination on branch `feat/category-filters`
   (stacked on `feat/api-throttling` @ `ee25213`): `get_members`, `get_suppliers`, `category_id`/
   `mode` on `get_customers`, `page`/`category_id` on `get_products`, `page`/`category_id`/

@@ -166,3 +166,18 @@ Stacked on `feat/api-throttling` (branch `feat/category-filters`). Additive only
   `thirdparty_ids` on `get_contacts`, `category_id` on `get_projects` + search variants;
   `get_thirdparties_by_category` refactored to one native page; `category_filters` get_docs topic
   in English in all 4 places; ~90 unit tests + 4 integration tests; codespell ignore `+categorie`.
+
+## Phase 15 — Extrafield tools (FR-17, in progress)
+
+Stacked on `feat/category-filters` (branch `feat/extrafield-tools`). Additive only.
+
+- Definitions CRUD over `/setup/extrafields` (admin-only upstream, surfaced + documented):
+  `get_extrafields` (flattened list), `get_extrafield`, `create_extrafield`, `update_extrafield`
+  (client-side GET-merge-PUT full record: upstream PUT requires `label` and nulls unmentioned keys),
+  `delete_extrafield`; `thirdparty`→`societe` / `contact`→`socpeople` normalized client-side
+  everywhere (FR-17.1–FR-17.7).
+- Values on objects via `array_options`: `get_object_extrafields` (strip `options_` prefix) and
+  `set_object_extrafields` (prefix + partial PUT, safe since PR #29237 / Dolibarr >= 20.0.4) over a
+  curated 14-type enum; `intervention` refused on set (PUT `@since 22.0.0`) (FR-17.8/FR-17.9).
+- Write-prefix gating under `MCP_READ_ONLY`; no version gating (all endpoints exist in Dolibarr 21)
+  (FR-17.10). Tests `tests/test_extrafields.py`, docs, CHANGELOG, version `20261225.1` (FR-17.11).

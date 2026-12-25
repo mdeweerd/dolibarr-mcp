@@ -433,6 +433,75 @@ this bug, and `_get_list`'s 404→`[]` mapping silently converted it into "empty
   table, bug explanation, union note), `docs/api-reference.md`, `README.md`, `CHANGELOG.md` and this
   section are updated; version bumped to `20261224.1`.
 
+### FR-17 — Extrafield tools (definitions + values)
+
+Dolibarr exposes extrafield **definitions** under `/setup/extrafields` (admin-only upstream) and
+extrafield **values** on objects via `array_options` (`options_`-prefixed keys) in object GET
+responses and POST/PUT payloads. FR-17 wraps both.
+
+Definitions (upstream: `htdocs/api/class/api_setup.class.php`; POST/PUT/DELETE added in Dolibarr
+20.0.0, GET list earlier — all present in the CI-pinned 21.0.0 and 24.0.4):
+
+- FR-17.1: `get_extrafields(elementtype?, sqlfilters?)` → `GET /setup/extrafields`. Optional
+  `elementtype` filter and raw `sqlfilters` passthrough (same trust level as `extra_sqlfilters`
+  elsewhere; do NOT run the whole filter string through `escape_sqlfilter_value`).
+  The upstream nested map `{elementtype: {name: {...}}}` is flattened client-side into a list of
+  records, each carrying `elementtype` + `name` + the definition fields; an empty upstream `[]` yields
+  `[]`.
+- FR-17.2: `get_extrafield(elementtype, attrname)` → `GET /setup/extrafields/{elementtype}/{attrname}`;
+  the nested single-record map is flattened to one record; upstream 404 propagates as a structured
+  error.
+- FR-17.3: `create_extrafield(elementtype, attrname, label, type, ...)` →
+  `POST /setup/extrafields/{elementtype}/{attrname}`. `label` and `type` are required by the tool
+  schema (upstream enforces only `label`, 400 if absent; 409 on duplicate). Optional body fields:
+  `size`, `pos`, `unique`, `required`, `default`, `param`, `alwayseditable`, `perms`, `list`, `help`,
+  `computed`, `totalizable`, `printable`, `langfile`. Returns the new definition id.
+- FR-17.4: `update_extrafield(elementtype, attrname, ...)` → `PUT /setup/extrafields/{elementtype}/{attrname}`.
+  Upstream quirk: PUT requires `label` in the body and reads ~16 keys directly (`$request_data['type']`
+  etc.), so a partial PUT would null out unmentioned fields. The client therefore GETs the current
+  definition first (404 → structured error), merges the provided fields over it (GET key `langs` maps
+  to PUT key `langfile`) and PUTs the full merged record.
+- FR-17.5: `delete_extrafield(elementtype, attrname)` →
+  `DELETE /setup/extrafields/{elementtype}/{attrname}`; upstream 404 propagates.
+- FR-17.6: elementtype aliases are normalized client-side in ALL definition tools:
+  `thirdparty`→`societe`, `contact`→`socpeople` (upstream maps these only on the GET endpoints, not
+  on POST/PUT/DELETE). Any other elementtype (e.g. `product`, `facture`, `projet`) is passed through
+  unchanged.
+- FR-17.7: all five definition endpoints are admin-only upstream (GET list also allows logins listed
+  in the `API_LOGINS_ALLOWED_FOR_GET_EXTRAFIELDS` constant). The tools surface the upstream 403
+  through the standard structured error and document the admin requirement in the tool descriptions
+  and `docs/api-reference.md`; no preflight check.
+
+Values on objects (upstream: object API classes; partial-`array_options` PUT is safe since the
+PR #29237 fix, backported to 18.0.7/20.0.4 — destructive on 17.0–18.0.6/20.0.0–20.0.3, so the tools
+require Dolibarr >= 20.0.4, satisfied by the supported >= 21):
+
+- FR-17.8: `get_object_extrafields(object_type, object_id)` → `GET {route}/{id}` for a curated
+  `object_type` enum, extracts `array_options` and strips the `options_` prefix, returning
+  `{attrname: value}`. Enum mapping (route ← object_type): `thirdparty`→`thirdparties`,
+  `contact`→`contacts`, `product`→`products`, `project`→`projects`, `invoice`→`invoices`,
+  `order`→`orders`, `proposal`→`proposals`, `member`→`members`, `ticket`→`tickets`,
+  `supplier_invoice`→`supplierinvoices`, `supplier_order`→`supplierorders`, `contract`→`contracts`,
+  `shipment`→`shipments`, `intervention`→`interventions`.
+- FR-17.9: `set_object_extrafields(object_type, object_id, values)` → `PUT {route}/{id}` with body
+  `{"array_options": {"options_<attrname>": value, ...}}` (keys prefixed with `options_` unless
+  already prefixed; canonical form, matches upstream GET output and upstream phpunit tests).
+  Partial updates are safe: upstream fetches the object first and applies only provided keys
+  (unmentioned extrafields survive). `values` keys are validated against `^[a-zA-Z0-9_]+$`
+  client-side. `intervention` is refused with a clear error (upstream PUT exists only since
+  Dolibarr 22.0.0); all other enum types are accepted. Upstream caveats surfaced as structured
+  errors: ticket PUT 409 on closed/canceled tickets, invoice/supplier-invoice protected fields.
+- FR-17.10: write gating: `create_extrafield`/`update_extrafield`/`delete_extrafield`/
+  `set_object_extrafields` carry write prefixes and are hidden/refused under `MCP_READ_ONLY=true`;
+  the read tools stay available. No version-based endpoint gating (all endpoints exist in the
+  minimum supported Dolibarr 21).
+- FR-17.11: tests in `tests/test_extrafields.py` mock the HTTP layer (client-level `AsyncMock` on
+  `request`, dispatch-level patched `DolibarrClient`): alias normalization, list flattening,
+  update merge-over-current (incl. `langs`→`langfile`), 404 propagation, `options_` prefixing and
+  stripping, key validation, intervention refusal, read-only gating, dispatch wiring.
+  `docs/api-reference.md` (coverage row + section), `README.md`, `CHANGELOG.md` (`[Unreleased]`)
+  and this section are updated; version bumped to `20261225.1`.
+
 ## Data model
 
 The server is stateless; it holds only:

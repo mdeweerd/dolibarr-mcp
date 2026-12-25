@@ -26,6 +26,12 @@ coverage, and contributor workflows.
   was sent (target status 1, 2 or 3). `get_emailing_substitution_fields` lists the substitution tags
   (`__EMAIL__`, `__LASTNAME__`, `__OTHER1__`..`__OTHER5__`, `__UNSUBSCRIBE__`, ...) usable in mailings
   and templates, with a short description of each.
+- **Extrafields** – definition CRUD over `/setup/extrafields` (`get_extrafields`, `get_extrafield`,
+  `create_extrafield`, `update_extrafield` with a client-side GET-merge-PUT full record — upstream PUT
+  would otherwise NULL unmentioned fields — `delete_extrafield`; ADMIN-only upstream, with
+  `thirdparty`→`societe`/`contact`→`socpeople` normalized client-side) plus values on objects via
+  `array_options` (`get_object_extrafields`, `set_object_extrafields` over a curated 14-type enum;
+  partial PUTs safe on Dolibarr >= 20.0.4, `intervention` refused on set).
 - **Supplier proposals (price requests)** – CRUD tools on `/supplierproposals`, scoped to what the REST
   API actually offers: no tool for validate, line update/delete or document upload (no endpoint exists on
   any released Dolibarr). `add_supplier_proposal_line` reads the instance version and refuses with an
