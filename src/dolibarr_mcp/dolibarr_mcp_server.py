@@ -6904,7 +6904,7 @@ async def _run_http_server(config: Config) -> None:
     elif config.oauth_enabled:
         print(f"🔐 OAuth2 authentication via SmartAuth issuer {config.effective_oauth_issuer}", file=sys.stderr)
 
-    session_manager = StreamableHTTPSessionManager(server, json_response=False, stateless=False)
+    session_manager = StreamableHTTPSessionManager(server, json_response=False, stateless=False, session_idle_timeout=86400)
     app = _build_http_app(session_manager, config)
     print(
         f"🌐 Starting MCP HTTP server on {config.mcp_http_host}:{config.mcp_http_port}",
