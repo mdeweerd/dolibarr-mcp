@@ -55,6 +55,22 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ### Added
 
+- (FR-17): extrafield tools — definitions CRUD over `/setup/extrafields` (`get_extrafields` with
+  client-side flattening of the upstream nested map into records carrying `elementtype` + `name`,
+  optional `elementtype` filter and raw `sqlfilters` passthrough; `get_extrafield`; `create_extrafield`;
+  `update_extrafield` with a client-side GET-merge-PUT full record because upstream PUT requires `label`
+  and NULLs unmentioned keys — GET key `langs` maps to PUT key `langfile`; `delete_extrafield`) and
+  values on objects via `array_options` (`get_object_extrafields` strips one leading `options_` prefix;
+  `set_object_extrafields` prefixes keys, validates them against `^[a-zA-Z0-9_]+$`, PUTs a partial
+  `array_options` body — safe since PR #29237 / Dolibarr >= 20.0.4 — and re-reads the object). All five
+  definition endpoints are ADMIN-only upstream (surfaced as structured 403 errors and documented; no
+  preflight check); the `thirdparty`→`societe` / `contact`→`socpeople` aliases are normalized client-side
+  everywhere (upstream maps them only on GET). Values tools use a curated 14-type `object_type` enum;
+  `intervention` is refused on set (upstream PUT exists only since Dolibarr 22.0.0). Write-prefix gating
+  under `MCP_READ_ONLY` (4 write tools hidden/refused, 3 read tools stay); no version-based endpoint
+  gating (all endpoints exist in Dolibarr 21). Tests in `tests/test_extrafields.py`;
+  docs/api-reference.md + README.md updated; version `20261225.1`.
+
 - Native category filters and bounded pagination on category-to-object read paths (FR-15): the MCP
   argument `category_id` maps to the upstream `category` request parameter on the list endpoints that
   natively support it. New tools: `get_members(limit=100, page=1, category_id=None)` (`GET /members`),

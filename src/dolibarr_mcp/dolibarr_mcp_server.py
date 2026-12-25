@@ -711,6 +711,27 @@ MAILING_TOOLS = frozenset(
     }
 )
 
+# FR-17.8: curated object_type enum of the extrafield values tools (the object_type ->
+# route map lives in dolibarr_client._OBJECT_EXTRAFIELD_ROUTES). "intervention" is
+# accepted on get_object_extrafields but refused by set_object_extrafields (upstream
+# PUT /interventions/{id} exists only since Dolibarr 22.0.0).
+EXTRAFIELD_OBJECT_TYPES = [
+    "thirdparty",
+    "contact",
+    "product",
+    "project",
+    "invoice",
+    "order",
+    "proposal",
+    "member",
+    "ticket",
+    "supplier_invoice",
+    "supplier_order",
+    "contract",
+    "shipment",
+    "intervention",
+]
+
 # Short compliance pointer used in the read-only emailing tool descriptions.
 _EMAILING_COMPLIANCE_SHORT = (
     "Compliance: email prospecting is regulated (GDPR (EU) 2016/679 art. 6(1)(f)/13/21(2); French CPCE "
@@ -5206,6 +5227,262 @@ def _all_tools():
                 "additionalProperties": False,
             },
         ),
+        # Extrafields (definitions + values on objects, FR-17)
+        Tool(
+            name="get_extrafields",
+            description=(
+                "List extrafield DEFINITIONS (GET /setup/extrafields). ADMIN-ONLY upstream (the GET list also "
+                "allows the logins listed in the API_LOGINS_ALLOWED_FOR_GET_EXTRAFIELDS constant); a 403 is "
+                "returned as a structured error. Optional elementtype filter — aliases 'thirdparty'→'societe' "
+                "and 'contact'→'socpeople' are normalized client-side, any other value passes through — and "
+                "raw sqlfilters passthrough (same trust level as extra_sqlfilters: the string is NOT escaped). "
+                "The upstream nested map {elementtype: {name: {...}}} is flattened into a list of records, "
+                "each carrying elementtype + name + the definition fields; an empty result yields []."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "elementtype": {
+                        "type": "string",
+                        "description": (
+                            "Filter by element type, e.g. 'societe', 'product', 'facture', 'projet', 'member' "
+                            "(aliases 'thirdparty'→'societe', 'contact'→'socpeople' normalized)"
+                        ),
+                    },
+                    "sqlfilters": {
+                        "type": "string",
+                        "description": "Raw Dolibarr sqlfilters string, passed through unchanged",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_extrafield",
+            description=(
+                "Fetch one extrafield DEFINITION (GET /setup/extrafields/{elementtype}/{attrname}). ADMIN-ONLY "
+                "upstream; a 403 or 404 ('Extrafield not found from attrname and elementtype') is returned as "
+                "a structured error. Aliases 'thirdparty'→'societe' and 'contact'→'socpeople' are normalized "
+                "client-side. The single-record nested map is flattened to one record with elementtype + name "
+                "+ the definition fields."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "elementtype": {
+                        "type": "string",
+                        "description": "Element type, e.g. 'societe', 'product', 'facture' (aliases normalized)",
+                    },
+                    "attrname": {
+                        "type": "string",
+                        "description": "Attribute name (code) of the extrafield, e.g. 'my_field'",
+                    },
+                },
+                "required": ["elementtype", "attrname"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="create_extrafield",
+            description=(
+                "Create an extrafield DEFINITION (POST /setup/extrafields/{elementtype}/{attrname}). ADMIN-ONLY "
+                "upstream. Required: label (upstream answers 400 if absent) and type; upstream answers 409 on "
+                "a duplicate attrname. Optional: size, pos, unique, required, default, param, alwayseditable, "
+                "perms, list, help, computed, totalizable, printable, langfile. Aliases 'thirdparty'→'societe' "
+                "and 'contact'→'socpeople' are normalized client-side (upstream maps them only on GET). "
+                'Returns {"id": <new definition id>}.'
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "elementtype": {
+                        "type": "string",
+                        "description": "Element type, e.g. 'societe', 'product', 'facture', 'projet', 'member' (aliases normalized)",
+                    },
+                    "attrname": {
+                        "type": "string",
+                        "description": "Attribute name (code) of the extrafield; object payloads use it as options_<attrname>",
+                    },
+                    "label": {"type": "string", "description": "Human-readable label (REQUIRED upstream: 400 if absent)"},
+                    "type": {
+                        "type": "string",
+                        "description": (
+                            "Field type, e.g. 'varchar', 'text', 'int', 'double', 'boolean', 'date', 'datetime', "
+                            "'select', 'sellist', 'chbox', 'radio', 'link', 'mail', 'phone', 'url', 'price', 'numeric'"
+                        ),
+                    },
+                    "size": {"type": ["string", "integer"], "description": "Field size, e.g. 255 for a varchar"},
+                    "pos": {"type": "integer", "description": "Display position"},
+                    "unique": {"type": "integer", "enum": [0, 1], "description": "1 = value must be unique"},
+                    "required": {"type": "integer", "enum": [0, 1], "description": "1 = field is mandatory"},
+                    "default": {"type": ["string", "number"], "description": "Default value"},
+                    "param": {
+                        "type": "string",
+                        "description": "Additional parameters, e.g. 'table:key:label' options for sellist/select types",
+                    },
+                    "alwayseditable": {
+                        "type": "integer",
+                        "enum": [0, 1],
+                        "description": "1 = editable even when the object is locked",
+                    },
+                    "perms": {"type": "string", "description": "Permission string required to view/edit the field"},
+                    "list": {"type": "integer", "enum": [0, 1], "description": "1 = shown in object lists"},
+                    "help": {"type": "string", "description": "Help text shown on the field"},
+                    "computed": {"type": "string", "description": "Computed expression (for computed fields)"},
+                    "totalizable": {"type": "integer", "enum": [0, 1], "description": "1 = field can be totalized on lists"},
+                    "printable": {"type": "integer", "enum": [0, 1], "description": "1 = field is printable on documents"},
+                    "langfile": {
+                        "type": "string",
+                        "description": "Language file holding the label translations, e.g. 'mymodule@mymodule' (returned as 'langs' by the GET endpoints)",
+                    },
+                },
+                "required": ["elementtype", "attrname", "label", "type"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_extrafield",
+            description=(
+                "Update an extrafield DEFINITION (PUT /setup/extrafields/{elementtype}/{attrname}). ADMIN-ONLY "
+                "upstream. Upstream quirk: PUT requires label and reads ~16 keys directly, so a partial body "
+                "would NULL the unmentioned fields — the tool therefore GETs the current definition first "
+                "(404 propagates), merges the provided fields over it ('langs' maps to 'langfile') and PUTs "
+                "the full merged record; only the fields you pass change. Aliases 'thirdparty'→'societe' and "
+                "'contact'→'socpeople' are normalized client-side. Returns {\"id\": <definition id>}."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "elementtype": {
+                        "type": "string",
+                        "description": "Element type, e.g. 'societe', 'product', 'facture', 'projet', 'member' (aliases normalized)",
+                    },
+                    "attrname": {
+                        "type": "string",
+                        "description": "Attribute name (code) of the extrafield",
+                    },
+                    "label": {"type": "string", "description": "Human-readable label"},
+                    "type": {
+                        "type": "string",
+                        "description": (
+                            "Field type, e.g. 'varchar', 'text', 'int', 'double', 'boolean', 'date', 'datetime', "
+                            "'select', 'sellist', 'chbox', 'radio', 'link', 'mail', 'phone', 'url', 'price', 'numeric'"
+                        ),
+                    },
+                    "size": {"type": ["string", "integer"], "description": "Field size, e.g. 255 for a varchar"},
+                    "pos": {"type": "integer", "description": "Display position"},
+                    "unique": {"type": "integer", "enum": [0, 1], "description": "1 = value must be unique"},
+                    "required": {"type": "integer", "enum": [0, 1], "description": "1 = field is mandatory"},
+                    "default": {"type": ["string", "number"], "description": "Default value"},
+                    "param": {
+                        "type": "string",
+                        "description": "Additional parameters, e.g. 'table:key:label' options for sellist/select types",
+                    },
+                    "alwayseditable": {
+                        "type": "integer",
+                        "enum": [0, 1],
+                        "description": "1 = editable even when the object is locked",
+                    },
+                    "perms": {"type": "string", "description": "Permission string required to view/edit the field"},
+                    "list": {"type": "integer", "enum": [0, 1], "description": "1 = shown in object lists"},
+                    "help": {"type": "string", "description": "Help text shown on the field"},
+                    "computed": {"type": "string", "description": "Computed expression (for computed fields)"},
+                    "totalizable": {"type": "integer", "enum": [0, 1], "description": "1 = field can be totalized on lists"},
+                    "printable": {"type": "integer", "enum": [0, 1], "description": "1 = field is printable on documents"},
+                    "langfile": {
+                        "type": "string",
+                        "description": "Language file holding the label translations, e.g. 'mymodule@mymodule' (returned as 'langs' by the GET endpoints)",
+                    },
+                },
+                "required": ["elementtype", "attrname"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="delete_extrafield",
+            description=(
+                "Delete an extrafield DEFINITION (DELETE /setup/extrafields/{elementtype}/{attrname}). "
+                "ADMIN-ONLY upstream; a 404 is returned as a structured error. Aliases 'thirdparty'→'societe' "
+                "and 'contact'→'socpeople' are normalized client-side (upstream maps them only on GET). "
+                "Deleting a definition does not delete the values already stored on objects."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "elementtype": {
+                        "type": "string",
+                        "description": "Element type, e.g. 'societe', 'product', 'facture' (aliases normalized)",
+                    },
+                    "attrname": {
+                        "type": "string",
+                        "description": "Attribute name (code) of the extrafield",
+                    },
+                },
+                "required": ["elementtype", "attrname"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_object_extrafields",
+            description=(
+                "Read the extrafield VALUES of one object (GET {route}/{id} for the curated object_type enum: "
+                "thirdparty→thirdparties, contact→contacts, product→products, project→projects, "
+                "invoice→invoices, order→orders, proposal→proposals, member→members, ticket→tickets, "
+                "supplier_invoice→supplierinvoices, supplier_order→supplierorders, contract→contracts, "
+                "shipment→shipments, intervention→interventions). Extracts the 'array_options' dict of the "
+                "object response and strips one leading 'options_' prefix from each key, returning "
+                "{attrname: value}. Related write: set_object_extrafields — partial array_options PUTs are "
+                "safe only on Dolibarr >= 20.0.4 (PR #29237; destructive on 17.0–18.0.6/20.0.0–20.0.3)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "object_type": {
+                        "type": "string",
+                        "enum": EXTRAFIELD_OBJECT_TYPES,
+                        "description": "Object type (curated enum mapped to its Dolibarr REST route)",
+                    },
+                    "object_id": {"type": "integer", "description": "Object id (rowid)"},
+                },
+                "required": ["object_type", "object_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="set_object_extrafields",
+            description=(
+                "Set extrafield VALUES on one object (PUT {route}/{id} with body "
+                '{"array_options": {"options_<attrname>": value, ...}}; keys are prefixed with \'options_\' '
+                "unless already prefixed, and validated against ^[a-zA-Z0-9_]+$ client-side). Partial updates "
+                "are SAFE on Dolibarr >= 20.0.4 (PR #29237: upstream fetches the object first and applies only "
+                "the provided keys — destructive on 17.0–18.0.6/20.0.0–20.0.3, hence the supported >= 21). "
+                "'intervention' is REFUSED (upstream PUT /interventions/{id} exists only since Dolibarr "
+                "22.0.0). Upstream caveats surface as structured errors: ticket PUT 409 on closed/canceled "
+                "tickets, invoice/supplier-invoice protected fields. On success the object is re-read and the "
+                "fresh {attrname: value} map is returned."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "object_type": {
+                        "type": "string",
+                        "enum": EXTRAFIELD_OBJECT_TYPES,
+                        "description": "Object type (curated enum mapped to its Dolibarr REST route; 'intervention' refused)",
+                    },
+                    "object_id": {"type": "integer", "description": "Object id (rowid)"},
+                    "values": {
+                        "type": "object",
+                        "description": (
+                            'Map of extrafield attrname → value, e.g. {"my_field": "abc"}; keys must match '
+                            "^[a-zA-Z0-9_]+$ and are sent as options_<attrname>"
+                        ),
+                        "additionalProperties": True,
+                    },
+                },
+                "required": ["object_type", "object_id", "values"],
+                "additionalProperties": False,
+            },
+        ),
         # Raw API Access
         Tool(
             name="dolibarr_raw_api",
@@ -6311,6 +6588,37 @@ async def handle_call_tool(name: str, arguments: dict):
 
             elif name == "delete_mailing":
                 result = await client.delete_mailing(arguments["mailing_id"])
+
+            # Extrafields (definitions + values on objects)
+            elif name == "get_extrafields":
+                result = await client.get_extrafields(
+                    elementtype=arguments.get("elementtype"),
+                    sqlfilters=arguments.get("sqlfilters"),
+                )
+
+            elif name == "get_extrafield":
+                result = await client.get_extrafield(arguments["elementtype"], arguments["attrname"])
+
+            elif name == "create_extrafield":
+                elementtype = arguments.pop("elementtype")
+                attrname = arguments.pop("attrname")
+                result = await client.create_extrafield(elementtype, attrname, data=arguments)
+
+            elif name == "update_extrafield":
+                elementtype = arguments.pop("elementtype")
+                attrname = arguments.pop("attrname")
+                result = await client.update_extrafield(elementtype, attrname, data=arguments)
+
+            elif name == "delete_extrafield":
+                result = await client.delete_extrafield(arguments["elementtype"], arguments["attrname"])
+
+            elif name == "get_object_extrafields":
+                result = await client.get_object_extrafields(arguments["object_type"], arguments["object_id"])
+
+            elif name == "set_object_extrafields":
+                result = await client.set_object_extrafields(
+                    arguments["object_type"], arguments["object_id"], arguments["values"]
+                )
 
             elif name == "dolibarr_raw_api":
                 confirmation_reason = arguments.pop("confirmation_reason", None)

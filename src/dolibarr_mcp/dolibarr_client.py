@@ -64,6 +64,56 @@ def _row_int(value: Any) -> int:
         return 0
 
 
+# FR-17.6: elementtype aliases upstream only maps on the GET endpoints (not on
+# POST/PUT/DELETE), so every definition tool normalizes them client-side.
+_EXTRAFIELD_ELEMENTTYPE_ALIASES = {"thirdparty": "societe", "contact": "socpeople"}
+
+
+def _normalize_extrafield_elementtype(elementtype: str) -> str:
+    """Normalize elementtype aliases: thirdparty→societe, contact→socpeople; else passthrough."""
+    return _EXTRAFIELD_ELEMENTTYPE_ALIASES.get(elementtype, elementtype)
+
+
+# FR-17.8: curated object_type -> REST route map for the extrafield values tools.
+_OBJECT_EXTRAFIELD_ROUTES = {
+    "thirdparty": "thirdparties",
+    "contact": "contacts",
+    "product": "products",
+    "project": "projects",
+    "invoice": "invoices",
+    "order": "orders",
+    "proposal": "proposals",
+    "member": "members",
+    "ticket": "tickets",
+    "supplier_invoice": "supplierinvoices",
+    "supplier_order": "supplierorders",
+    "contract": "contracts",
+    "shipment": "shipments",
+    "intervention": "interventions",
+}
+
+# FR-17.4: the exact keys upstream PUT reads directly; a partial body NULLs the
+# unmentioned ones, so update_extrafield always PUTs the full merged record.
+_EXTRAFIELD_PUT_KEYS = (
+    "label",
+    "type",
+    "pos",
+    "size",
+    "unique",
+    "required",
+    "default",
+    "param",
+    "alwayseditable",
+    "perms",
+    "list",
+    "help",
+    "computed",
+    "langfile",
+    "totalizable",
+    "printable",
+)
+
+
 class DolibarrClient:
     """Professional Dolibarr API client with comprehensive functionality."""
 
@@ -4361,6 +4411,208 @@ class DolibarrClient:
                 break
             page += 1
         return await self.request("DELETE", f"mailings/{mailing_id}")
+
+    # ============================================================================
+    # EXTRAFIELDS (definitions + values on objects, FR-17)
+    # ============================================================================
+
+    @staticmethod
+    def _flatten_extrafield_map(data: Any) -> List[Dict[str, Any]]:
+        """Flatten the upstream nested map ``{elementtype: {attrname: {...}}}`` (FR-17.1).
+
+        Each record carries the definition fields plus ``elementtype`` and ``name``
+        (the attrname). An empty upstream answer (``[]``) yields ``[]``.
+        """
+        records: List[Dict[str, Any]] = []
+        if not isinstance(data, dict):
+            return records
+        for elementtype, attrs in data.items():
+            if not isinstance(attrs, dict):
+                continue
+            for name, definition in attrs.items():
+                if not isinstance(definition, dict):
+                    continue
+                record = dict(definition)
+                record["elementtype"] = elementtype
+                record["name"] = name
+                records.append(record)
+        return records
+
+    @staticmethod
+    def _extrafield_definition_endpoint(elementtype: str, attrname: str) -> str:
+        """Build ``setup/extrafields/{elementtype}/{attrname}`` (normalized, quoted segments)."""
+        elementtype = _normalize_extrafield_elementtype(elementtype)
+        return f"setup/extrafields/{quote(str(elementtype), safe='')}/{quote(str(attrname), safe='')}"
+
+    async def get_extrafields(self, elementtype: Optional[str] = None, sqlfilters: Optional[str] = None) -> List[Dict[str, Any]]:
+        """List extrafield definitions via ``GET /setup/extrafields`` (FR-17.1).
+
+        Admin-only upstream (the GET list also allows the logins listed in the
+        ``API_LOGINS_ALLOWED_FOR_GET_EXTRAFIELDS`` constant); a 403 surfaces through
+        the standard structured error. ``elementtype`` aliases are normalized
+        client-side; ``sqlfilters`` is a RAW passthrough (same trust level as
+        ``extra_sqlfilters`` elsewhere — the whole string is not escaped). The
+        upstream nested map is flattened into a list of records; ``[]`` yields ``[]``.
+        """
+        params: Dict[str, Any] = {}
+        if elementtype:
+            params["elementtype"] = _normalize_extrafield_elementtype(elementtype)
+        if sqlfilters:
+            params["sqlfilters"] = sqlfilters
+        result = await self.request("GET", "setup/extrafields", params=params)
+        return self._flatten_extrafield_map(result)
+
+    async def get_extrafield(self, elementtype: str, attrname: str) -> Dict[str, Any]:
+        """Fetch one extrafield definition (FR-17.2) via ``GET /setup/extrafields/{elementtype}/{attrname}``.
+
+        The single-record nested map is flattened to one flat record (with
+        ``elementtype`` + ``name``); an upstream 404 propagates as a structured error.
+        Admin-only upstream.
+        """
+        result = await self.request("GET", self._extrafield_definition_endpoint(elementtype, attrname))
+        records = self._flatten_extrafield_map(result)
+        return records[0] if records else {}
+
+    async def create_extrafield(
+        self, elementtype: str, attrname: str, data: Optional[Dict[str, Any]] = None, **kwargs
+    ) -> Dict[str, Any]:
+        """Create an extrafield definition (FR-17.3) via ``POST /setup/extrafields/{elementtype}/{attrname}``.
+
+        Admin-only upstream; no alias mapping upstream on POST, so ``elementtype`` is
+        normalized client-side. Upstream requires ``label`` (400 if absent) and
+        answers 409 on a duplicate; ``type`` is required by the tool schema. Optional
+        body fields: ``size``, ``pos``, ``unique``, ``required``, ``default``,
+        ``param``, ``alwayseditable``, ``perms``, ``list``, ``help``, ``computed``,
+        ``totalizable``, ``printable``, ``langfile``. Upstream returns a raw int id,
+        wrapped here as ``{"id": ...}``.
+        """
+        endpoint = self._extrafield_definition_endpoint(elementtype, attrname)
+        payload = self._merge_payload(data, **kwargs)
+        payload = self._validate_payload(endpoint=endpoint, payload=payload, required_fields=["label", "type"])
+        result = await self.request("POST", endpoint, data=payload)
+        return {"id": self._extract_identifier(result)}
+
+    async def update_extrafield(
+        self, elementtype: str, attrname: str, data: Optional[Dict[str, Any]] = None, **kwargs
+    ) -> Dict[str, Any]:
+        """Update an extrafield definition (FR-17.4) via ``PUT /setup/extrafields/{elementtype}/{attrname}``.
+
+        Upstream quirk: PUT requires ``label`` and reads ~16 keys directly, so a
+        partial body would NULL the unmentioned fields. The client therefore GETs the
+        current definition first (404 propagates), merges the provided fields over it
+        (GET key ``langs`` maps to PUT key ``langfile``; a field you don't pass keeps
+        its current value) and PUTs the full merged record built from exactly the keys
+        upstream reads. Admin-only upstream. Returns ``{"id": ...}``.
+        """
+        endpoint = self._extrafield_definition_endpoint(elementtype, attrname)
+        current = await self.get_extrafield(elementtype, attrname)
+        provided = self._merge_payload(data, **kwargs)
+        merged: Dict[str, Any] = {}
+        for key in _EXTRAFIELD_PUT_KEYS:
+            value = provided.get(key)
+            if value is None:
+                value = current.get("langs") if key == "langfile" else current.get(key)
+            if value is not None:
+                merged[key] = value
+        result = await self.request("PUT", endpoint, data=merged)
+        return {"id": self._extract_identifier(result)}
+
+    async def delete_extrafield(self, elementtype: str, attrname: str) -> Dict[str, Any]:
+        """Delete an extrafield definition (FR-17.5) via ``DELETE /setup/extrafields/{elementtype}/{attrname}``.
+
+        Admin-only upstream; no alias mapping upstream on DELETE, so ``elementtype``
+        is normalized client-side. An upstream 404 propagates as a structured error.
+        """
+        return await self.request("DELETE", self._extrafield_definition_endpoint(elementtype, attrname))
+
+    def _object_extrafield_route(self, object_type: str) -> str:
+        """Map a curated ``object_type`` to its REST route (FR-17.8); invalid → 400 validation error."""
+        route = _OBJECT_EXTRAFIELD_ROUTES.get(object_type)
+        if route is None:
+            message = f"invalid object_type {object_type!r}: must be one of {sorted(_OBJECT_EXTRAFIELD_ROUTES)}"
+            raise DolibarrValidationError(
+                message=message,
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=str(object_type),
+                    message=message,
+                    invalid_fields=[{"field": "object_type", "reason": "unknown object type"}],
+                ),
+            )
+        return route
+
+    async def get_object_extrafields(self, object_type: str, object_id: int) -> Dict[str, Any]:
+        """Read the extrafield VALUES of an object (FR-17.8) via ``GET {route}/{id}``.
+
+        Extracts the ``array_options`` dict of the object GET response (missing/None
+        → ``{}``) and strips ONE leading ``options_`` prefix from each key, returning
+        ``{attrname: value}``. ``object_type`` maps to the route through the curated
+        14-value enum; an invalid value is a client-side validation error.
+        """
+        route = self._object_extrafield_route(object_type)
+        result = await self.request("GET", f"{route}/{object_id}")
+        options = result.get("array_options") if isinstance(result, dict) else None
+        if not isinstance(options, dict):
+            return {}
+        return {key.removeprefix("options_"): value for key, value in options.items()}
+
+    async def set_object_extrafields(self, object_type: str, object_id: int, values: Dict[str, Any]) -> Dict[str, Any]:
+        """Set extrafield VALUES on an object (FR-17.9) via ``PUT {route}/{id}``.
+
+        Body: ``{"array_options": {"options_<attrname>": value, ...}}`` — keys are
+        prefixed with ``options_`` unless already prefixed. Partial updates are safe
+        on Dolibarr >= 20.0.4 (PR #29237: upstream fetches the object first and
+        applies only the provided keys; destructive on 17.0–18.0.6/20.0.0–20.0.3).
+        ``values`` keys are validated against ``^[a-zA-Z0-9_]+$`` client-side.
+        ``intervention`` is refused (upstream PUT exists only since Dolibarr 22.0.0).
+        Upstream caveats surface as structured errors: ticket PUT 409 on
+        closed/canceled tickets, invoice/supplier-invoice protected fields. On
+        success the object is re-read and the fresh ``{attrname: value}`` map is
+        returned.
+        """
+        route = self._object_extrafield_route(object_type)
+        endpoint = f"{route}/{object_id}"
+        if object_type == "intervention":
+            message = (
+                "setting extrafield values on 'intervention' is refused: the upstream "
+                "PUT /interventions/{id} endpoint exists only since Dolibarr 22.0.0"
+            )
+            raise DolibarrValidationError(
+                message=message,
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=endpoint,
+                    message=message,
+                    invalid_fields=[{"field": "object_type", "reason": "intervention set refused (upstream PUT since 22.0.0)"}],
+                ),
+            )
+        self._require_positive_int_id("object_id", object_id, endpoint=endpoint)
+        if not isinstance(values, dict):
+            message = "values must be an object mapping extrafield names to values"
+            raise DolibarrValidationError(
+                message=message,
+                status_code=400,
+                response_data=self._build_validation_error(
+                    endpoint=endpoint,
+                    message=message,
+                    invalid_fields=[{"field": "values", "reason": "must be an object"}],
+                ),
+            )
+        for key in values:
+            if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9_]+", key):
+                message = f"invalid extrafield name {key!r}: must match ^[a-zA-Z0-9_]+$"
+                raise DolibarrValidationError(
+                    message=message,
+                    status_code=400,
+                    response_data=self._build_validation_error(
+                        endpoint=endpoint,
+                        message=message,
+                        invalid_fields=[{"field": str(key), "reason": "must match ^[a-zA-Z0-9_]+$"}],
+                    ),
+                )
+        array_options = {key if key.startswith("options_") else f"options_{key}": value for key, value in values.items()}
+        await self.request("PUT", endpoint, data={"array_options": array_options})
+        return await self.get_object_extrafields(object_type, object_id)
 
     # ============================================================================
     # RAW API CALL

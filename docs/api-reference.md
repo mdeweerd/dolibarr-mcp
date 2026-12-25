@@ -37,6 +37,7 @@ scope that the sibling `prestashop-mcp` project implements for PrestaShop.
 | Supplier proposals                   | /supplierproposals                                                                                                    | `get_supplier_proposals`, `get_supplier_proposal_by_id`, `create_supplier_proposal` (draft, no lines), `update_supplier_proposal`, `delete_supplier_proposal` (draft only), `add_supplier_proposal_line` (Dolibarr 25.0.0+; no REST endpoint for validate/line update-delete/document upload)                                                                                                       |
 | Supplier orders                      | /supplierorders                                                                                                       | `get_supplier_orders`, `get_supplier_order_by_id`, `create_supplier_order`, `update_supplier_order`, `delete_supplier_order` (draft only), `add_supplier_order_line` (23.0+), `validate_supplier_order`, `approve_supplier_order`, `send_supplier_order`, `receive_supplier_order`                                                                                                                  |
 | Emailing (Dolibarr >= 23)            | `/emailtemplates`, `/mailings`                                                                                        | `get_email_templates`, `get_email_template`, `create_email_template`, `get_mailings`, `get_mailing`, `get_mailing_targets`, `create_mailing`, `add_mailing_target`, `update_email_template`, `delete_email_template`, `update_mailing`, `delete_mailing`, `get_emailing_substitution_fields`                                                                                                        |
+| Extrafields (FR-17)                  | `/setup/extrafields` (+ `/{elementtype}/{attrname}`), object `array_options` on `{route}/{id}`                       | Definitions (ADMIN-only upstream): `get_extrafields`, `get_extrafield`, `create_extrafield`, `update_extrafield` (client-side GET-merge-PUT), `delete_extrafield`; values on objects (14-type enum): `get_object_extrafields`, `set_object_extrafields`           |
 
 Every endpoint supports create, read, update and delete operations unless noted otherwise. The Dolibarr
 instance that informed this reference currently contains live data for users, third parties and contacts;
@@ -267,3 +268,54 @@ when the instance does not expose them, e.g. on Dolibarr 21):
   personal mailboxes (`prenom.nom@...`): the CNIL treats them as personal data regardless of the domain —
   a gmail, hotmail or orange address is not indicative of a personal mailbox, many companies use such
   domains for their company address. The tool descriptions carry this reminder.
+
+## Extrafields
+
+Extrafield **definitions** live under `/setup/extrafields` (upstream
+`htdocs/api/class/api_setup.class.php`; all five endpoints exist in the supported Dolibarr >= 21) and
+are **ADMIN-only upstream** — the GET list also allows the logins listed in the
+`API_LOGINS_ALLOWED_FOR_GET_EXTRAFIELDS` constant. A 403 surfaces through the standard structured
+error; there is no preflight check. Extrafield **values** travel on the objects themselves via
+`array_options` (`options_`-prefixed keys) in GET responses and PUT payloads.
+
+- **Definitions** – `get_extrafields` calls `GET /setup/extrafields` (optional `elementtype` filter
+  and raw `sqlfilters` passthrough — same trust level as `extra_sqlfilters` elsewhere, the string is
+  NOT escaped) and flattens the upstream nested map `{elementtype: {attrname: {...}}}` into a list of
+  records, each carrying `elementtype` + `name` + the definition fields (`[]` upstream yields `[]`).
+  `get_extrafield` fetches one definition via `GET /setup/extrafields/{elementtype}/{attrname}`
+  (flattened the same way; upstream 404 "Extrafield not found from attrname and elementtype"
+  propagates). `create_extrafield` calls `POST /setup/extrafields/{elementtype}/{attrname}` —
+  upstream requires `label` (400 if absent) and answers 409 on a duplicate; `label` and `type` are
+  required by the tool schema; optional body fields: `size`, `pos`, `unique`, `required`, `default`,
+  `param`, `alwayseditable`, `perms`, `list`, `help`, `computed`, `totalizable`, `printable`,
+  `langfile`; the raw int id upstream returns is wrapped as `{"id": ...}`. `delete_extrafield` calls
+  `DELETE /setup/extrafields/{elementtype}/{attrname}` (404 propagates).
+- **Elementtype aliases** – upstream maps `thirdparty`→`societe` and `contact`→`socpeople` ONLY on
+  the GET endpoints, so ALL five definition tools normalize these aliases client-side (any other
+  elementtype, e.g. `product`, `facture`, `projet`, passes through unchanged). Path segments are
+  URL-quoted.
+- **Update merge behavior** – upstream PUT requires `label` and reads ~16 keys directly, so a partial
+  body would NULL the unmentioned fields. `update_extrafield` therefore GETs the current definition
+  first (404 propagates), merges the provided fields over it (GET key `langs` maps to PUT key
+  `langfile`) and PUTs the full merged record built from exactly the keys upstream reads: `label`,
+  `type`, `pos`, `size`, `unique`, `required`, `default`, `param`, `alwayseditable`, `perms`, `list`,
+  `help`, `computed`, `langfile`, `totalizable`, `printable`; a field you don't pass keeps its
+  current value). Only the fields you pass change.
+- **Values on objects** – `get_object_extrafields(object_type, object_id)` calls `GET {route}/{id}`
+  for a curated 14-value `object_type` enum (`thirdparty`→`thirdparties`, `contact`→`contacts`,
+  `product`→`products`, `project`→`projects`, `invoice`→`invoices`, `order`→`orders`,
+  `proposal`→`proposals`, `member`→`members`, `ticket`→`tickets`, `supplier_invoice`→`supplierinvoices`,
+  `supplier_order`→`supplierorders`, `contract`→`contracts`, `shipment`→`shipments`,
+  `intervention`→`interventions`), extracts the `array_options` dict (missing/None → `{}`) and strips
+  ONE leading `options_` prefix from each key, returning `{attrname: value}`. An invalid `object_type`
+  is a client-side validation error. `set_object_extrafields(object_type, object_id, values)` calls
+  `PUT {route}/{id}` with body `{"array_options": {"options_<attrname>": value, ...}}` (keys prefixed
+  with `options_` unless already prefixed; every key validated against `^[a-zA-Z0-9_]+$` client-side)
+  and re-reads the object on success, returning the fresh `{attrname: value}` map.
+- **Partial-PUT safety** – upstream fetches the object first and applies only the provided
+  `array_options` keys (unmentioned extrafields survive), safe since the PR #29237 fix backported to
+  18.0.7/20.0.4 — destructive on 17.0–18.0.6/20.0.0–20.0.3, hence the supported Dolibarr >= 21.
+- **Caveats** – `set_object_extrafields` REFUSES `intervention` (upstream `PUT /interventions/{id}`
+  exists only since Dolibarr 22.0.0; the GET works). Upstream errors surface as structured errors:
+  ticket PUT answers 409 on closed/canceled tickets; invoice/supplier-invoice PUTs protect some
+  fields. Deleting a definition does not delete the values already stored on objects.
